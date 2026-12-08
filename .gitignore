@@ -1,0 +1,26 @@
+# Secrets — never commit. Use .env.example as the template instead.
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Wheel build output (`scripts/build_rag_mcp_wheel.sh`)
+build/
+dist/
+
+# Local runtime data (SQLite audit / OAuth stores)
+data/
+*.sqlite3
+*.log
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

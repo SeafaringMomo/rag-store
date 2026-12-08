@@ -1,0 +1,233 @@
+"""Gateway assembly and consent-page tests.
+
+Services are faked at the module boundary (`build_server`), so these pin routing,
+auth-mode wiring, the loopback guard and the consent flow — not Milvus or MinIO.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import re
+from pathlib import Path
+
+import pytest
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
+
+from rag_mcp.gateway import main as gateway_main
+from rag_mcp.gateway.consent import consent_endpoint
+from rag_mcp.gateway.oauth_provider import SimpleOAuthProvider
+from rag_mcp.gateway.store import OAuthStore
+from rag_mcp.sdk.settings import McpSettings
+
+
+def settings_for(tmp_path: Path, **overrides) -> McpSettings:
+    base = dict(
+        gateway_host="127.0.0.1", gateway_port=8765, public_url="",
+        auth_mode="dev", dev_token="test-token",
+        dev_scopes="rag:read,rag:write,rag:admin", admin_password="s3cret",
+        access_token_ttl=3600, refresh_token_ttl=3600,
+        max_body_bytes=8 * 1024 * 1024, max_inline_object_bytes=1024 * 1024,
+        presign_ttl=900, service_version="test",
+        settings_database=tmp_path / "usage.sqlite3",
+        audit_database=tmp_path / "audit.sqlite3",
+        milvus_uri="http://127.0.0.1:19530", milvus_token="", milvus_database="",
+        milvus_collection="tmp_documents", minio_endpoint="127.0.0.1:9000",
+        minio_access_key="minioadmin", minio_secret_key="minioadmin",
+        minio_bucket="test-documents", minio_secure=False)
+    base.update(overrides)
+    return McpSettings(**base)
+
+
+class FakeService:
+    """Stands in for an MCPServer: only the surface `build_app` touches."""
+
+    def __init__(self):
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def run():
+            yield
+
+        self.session_manager = type("SM", (), {"run": staticmethod(run)})()
+
+    def streamable_http_app(self, **_kwargs):
+        return Starlette(routes=[])
+
+
+def routes_of(app) -> set[str]:
+    """Route paths, unwrapping the middleware layers added around the app.
+
+    `build_app` wraps the Starlette app in `_MountSlashMiddleware` (and, with
+    REST enabled, `_RestAuthMiddleware`), so the test has to walk down to the
+    object that actually owns `.routes`.
+    """
+    inner = app
+    while not hasattr(inner, "routes") and hasattr(inner, "app"):
+        inner = inner.app
+    return {getattr(route, "path", "") for route in inner.routes}
+
+
+@pytest.fixture()
+def fake_services(monkeypatch):
+    # Accept the optional verifier: in oauth mode the gateway passes the OAuth
+    # provider down to the services through it.
+    monkeypatch.setattr("rag_mcp.vector.server.build_server",
+                        lambda settings, token_verifier=None: FakeService())
+    monkeypatch.setattr("rag_mcp.object.server.build_server",
+                        lambda settings, token_verifier=None: FakeService())
+
+
+@pytest.fixture()
+def provider(tmp_path) -> SimpleOAuthProvider:
+    return SimpleOAuthProvider(OAuthStore(tmp_path / "oauth.sqlite3"),
+                               admin_password="s3cret", access_ttl=3600,
+                               refresh_ttl=3600)
+
+
+# -------------------------------------------------------------- mounting
+def test_dev_mode_mounts_both_services_and_health(fake_services, tmp_path) -> None:
+    app = routes_of(gateway_main.build_app(settings_for(tmp_path)))
+    assert {"/healthz", "/metrics", "/mcp/vector", "/mcp/object"} <= app
+    assert "/token" not in app, "dev mode must not expose an OAuth token endpoint"
+
+
+def test_oauth_mode_adds_metadata_and_consent(fake_services, tmp_path) -> None:
+    app = routes_of(gateway_main.build_app(settings_for(tmp_path, auth_mode="oauth")))
+    assert {"/.well-known/oauth-authorization-server", "/token", "/revoke",
+            "/authorize", "/authorize/consent"} <= app
+    assert any("oauth-protected-resource" in p for p in app)
+
+
+def test_non_loopback_bind_is_refused(fake_services, tmp_path) -> None:
+    with pytest.raises(RuntimeError, match="loopback"):
+        gateway_main.build_app(settings_for(tmp_path, gateway_host="0.0.0.0"))
+
+
+def test_localhost_is_accepted(fake_services, tmp_path) -> None:
+    gateway_main.build_app(settings_for(tmp_path, gateway_host="localhost"))
+
+
+def test_health_reports_mounts_and_mode(fake_services, tmp_path) -> None:
+    app = gateway_main.build_app(settings_for(tmp_path))
+    client = TestClient(app)
+    body = client.get("/healthz").json()
+    assert body["service"] == "mcp-gateway"
+    assert body["auth_mode"] == "dev"
+    assert body["mounts"] == ["/mcp/vector", "/mcp/object"]
+
+
+def test_oauth_database_sits_beside_the_audit_log(tmp_path) -> None:
+    settings = settings_for(tmp_path)
+    assert gateway_main.oauth_database(settings) == tmp_path / "mcp_oauth.sqlite3"
+
+
+# --------------------------------------------------------------- consent
+def _consent_app(provider: SimpleOAuthProvider) -> Starlette:
+    from starlette.routing import Route
+
+    async def consent(request):
+        return await consent_endpoint(provider, request)
+
+    return Starlette(routes=[Route("/authorize/consent", consent,
+                                   methods=["GET", "POST"])])
+
+
+def _new_pending(provider: SimpleOAuthProvider) -> str:
+    from mcp.server.auth.provider import AuthorizationParams
+    from mcp.shared.auth import OAuthClientInformationFull
+
+    client = OAuthClientInformationFull(
+        client_id="client-a", redirect_uris=["http://localhost:9/cb"],
+        client_name="<script>alert(1)</script>", grant_types=["authorization_code"],
+        response_types=["code"], token_endpoint_auth_method="none")
+    provider.store.put_client(client)
+    params = AuthorizationParams(state="s1", scopes=["rag:read"],
+                                 code_challenge="ch", redirect_uri="http://localhost:9/cb",
+                                 redirect_uri_provided_explicitly=True)
+
+    async def run():
+        return await provider.authorize(client, params)
+
+    url = asyncio.run(run())
+    return url.split("request_id=")[1]
+
+
+def test_consent_escapes_client_supplied_html(provider) -> None:
+    request_id = _new_pending(provider)
+    body = TestClient(_consent_app(provider)).get(
+        f"/authorize/consent?request_id={request_id}").text
+    assert "<script>alert(1)</script>" not in body
+    assert "&lt;script&gt;" in body
+
+
+def test_consent_page_sets_a_restrictive_csp(provider) -> None:
+    request_id = _new_pending(provider)
+    response = TestClient(_consent_app(provider)).get(
+        f"/authorize/consent?request_id={request_id}")
+    assert response.headers["content-security-policy"].startswith("default-src 'none'")
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_consent_unknown_request_is_404(provider) -> None:
+    response = TestClient(_consent_app(provider)).get("/authorize/consent?request_id=nope")
+    assert response.status_code == 404
+
+
+def test_consent_wrong_password_rerenders_without_consuming(provider) -> None:
+    request_id = _new_pending(provider)
+    client = TestClient(_consent_app(provider))
+    response = client.post("/authorize/consent",
+                           data={"request_id": request_id, "decision": "approve",
+                                 "password": "wrong"})
+    assert response.status_code == 403
+    assert "incorrect administrator password" in response.text
+    assert provider.pending(request_id) is not None, "a wrong password must not spend the request"
+
+
+def test_consent_approve_redirects_with_code(provider) -> None:
+    request_id = _new_pending(provider)
+    client = TestClient(_consent_app(provider), follow_redirects=False)
+    response = client.post("/authorize/consent",
+                           data={"request_id": request_id, "decision": "approve",
+                                 "password": "s3cret"})
+    assert response.status_code == 303
+    location = response.headers["location"]
+    assert location.startswith("http://localhost:9/cb?")
+    assert re.search(r"code=[A-Za-z0-9_-]{10,}", location)
+    assert "state=s1" in location
+
+
+def test_consent_deny_redirects_with_access_denied(provider) -> None:
+    request_id = _new_pending(provider)
+    client = TestClient(_consent_app(provider), follow_redirects=False)
+    response = client.post("/authorize/consent",
+                           data={"request_id": request_id, "decision": "deny"})
+    assert response.status_code == 303
+    assert "error=access_denied" in response.headers["location"]
+
+
+def test_module_entry_starts_the_server(monkeypatch) -> None:
+    """`python -m rag_mcp.gateway.main` must serve, not exit silently.
+
+    Without a `__main__` guard the module imports, exits 0 and starts nothing,
+    which a deploy script reads as success.
+    """
+    import runpy
+    import uvicorn
+
+    started = {}
+
+    def fake_run(app, host, port, **kwargs):
+        started.update(started=True, host=host, port=port)
+        raise SystemExit(0)          # stop before binding a socket
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setattr(gateway_main, "load_settings",
+                        lambda: settings_for(Path("/tmp")))
+    monkeypatch.setattr(gateway_main, "build_app", lambda settings: object())
+
+    with pytest.raises(SystemExit):
+        runpy.run_module("rag_mcp.gateway.main", run_name="__main__")
+
+    assert started["started"] is True

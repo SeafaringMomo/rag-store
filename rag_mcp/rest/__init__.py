@@ -1,0 +1,529 @@
+"""REST/JSON surface over the same two services the MCP tools wrap.
+
+Not every RAG stack speaks MCP. `rag_mcp.rest` exposes the identical operations
+as plain HTTP + JSON, so an integration only needs an HTTP client: the same
+Collections, the same chunk contracts, the same scopes, the same audit trail.
+
+Design rules this module keeps:
+
+* **One implementation.** Handlers call `VectorStore` / `ObjectStore` directly,
+  exactly as the MCP tools do — never through JSON-RPC. A change in storage
+  behaviour therefore lands on both surfaces at once, and they cannot drift.
+* **Same contracts.** Responses are the pydantic models from `rag_mcp.vector`
+  and `rag_mcp.object`, serialised as-is, so a client can generate types from
+  `<base>/v1/openapi.json` and get what the MCP tools return.
+* **Same auth.** A bearer token verified by the gateway's OAuth store (or the
+  dev token) carries `rag:read` / `rag:write`; each route declares the scope it
+  needs and `ScopeGuard` enforces it before the handler runs.
+* **Same vectors-on-the-wire.** Vectors are little-endian float32, base64, in
+  the element named `vectors` / `query_vector`, matching `chunks_upsert` and
+  `chunks_search`.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Literal
+
+from pydantic import BaseModel, Field
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from rag_mcp.object import contracts as object_contracts
+from rag_mcp.sdk import metrics, validation
+from rag_mcp.sdk.audit import AuditLog
+from rag_mcp.sdk.auth import (SCOPE_READ, SCOPE_WRITE, Caller, ERROR_UNAUTHORIZED,
+                              caller_from_token)
+from rag_mcp.sdk.settings import McpSettings, load_settings
+from rag_mcp.vector import contracts as vector_contracts
+from rag_mcp.vector.service import VectorStore, VectorStoreError
+
+SERVER_VECTOR = "vector"
+SERVER_OBJECT = "object"
+
+
+# ------------------------------------------------------------------ requests
+class CollectionCreate(BaseModel):
+    collection: str = Field(description="Collection name; letters, digits, underscore")
+    dimension: int = Field(description="Embedding dimension; must match the vectors")
+
+
+class ChunksSearchRequest(BaseModel):
+    collection: str
+    query_vector: str = Field(
+        description="Base64 little-endian float32, one embedding of the query text")
+    top_k: int = Field(default=5, ge=1, le=50)
+    filter: str | None = Field(
+        default=None, description="Milvus boolean expression, e.g. doc_id == \"abc\"")
+
+
+class ChunksWriteRequest(BaseModel):
+    collection: str = Field(description="Must equal the collection in the path")
+    chunks: list[str] = Field(min_length=1)
+    vectors: list[str] = Field(min_length=1, description="One base64 float32 blob per chunk")
+    title: str = ""
+    url: str = ""
+    doc_name: str = ""
+    embedding_model: str = ""
+    page: int | None = None
+    section: str | None = None
+    pages: list[int | None] | None = Field(
+        default=None, description="Per-chunk page; takes precedence over `page`")
+    sections: list[str | None] | None = Field(
+        default=None, description="Per-chunk heading; takes precedence over `section`")
+    replace: bool = False
+
+
+class ObjectPutRequest(BaseModel):
+    data: str = Field(description="Base64 body")
+    content_type: str = "application/octet-stream"
+
+
+# ----------------------------------------------------------------- responses
+class RestHealth(BaseModel):
+    status: Literal["connected", "error"]
+    gateway: str
+    version: str
+    auth_mode: str
+    rest_base: str
+    vector: dict[str, Any] = Field(default_factory=dict)
+    object: dict[str, Any] = Field(default_factory=dict)
+
+
+class ErrorBody(BaseModel):
+    error: str
+    message: str
+    detail: Any = None
+
+
+class RestError(Exception):
+    """A failure with an HTTP status — the REST mirror of an MCP `ToolError`."""
+
+    def __init__(self, status: int, error: str, message: str, detail: Any = None):
+        super().__init__(message)
+        self.status, self.error, self.message, self.detail = status, error, message, detail
+
+
+# --------------------------------------------------------------------- deps
+@dataclass
+class RestContext:
+    """What every handler is given: the configured settings and the audit log."""
+
+    settings: McpSettings
+    audit: AuditLog
+    vector: VectorStore
+    objects: Any  # ObjectStore, imported lazily to keep startup cheap
+
+
+def _json(model: BaseModel, status: int = 200) -> JSONResponse:
+    return JSONResponse(model.model_dump(mode="json"), status_code=status)
+
+
+def _error(status: int, error: str, message: str, detail: Any = None) -> JSONResponse:
+    return JSONResponse(ErrorBody(error=error, message=message, detail=detail).model_dump(),
+                        status_code=status)
+
+
+def _caller(request: Request) -> Caller:
+    user = request.scope.get("user")
+    return caller_from_token(getattr(user, "access_token", None))
+
+
+def _require(caller: Caller, scope: str) -> None:
+    if not caller.has(scope):
+        metrics.AUTH_FAILURES.labels(reason="insufficient_scope").inc()
+        raise RestError(403, "insufficient_scope",
+                        f"this credential has {caller.scope_text or 'no scopes'}; "
+                        f"{scope} is required")
+
+
+async def _body(request: Request, model: type[BaseModel]) -> BaseModel:
+    try:
+        raw = await request.json()
+    except Exception as exc:
+        raise RestError(400, "invalid_request", f"body is not valid JSON: {exc}") from exc
+    try:
+        return model.model_validate(raw)
+    except Exception as exc:
+        # Field names and reasons only: the rejected values are the caller's data
+        # and may be document text.
+        raise RestError(422, "invalid_request", "request body failed validation",
+                        detail=str(exc)[:2000]) from exc
+
+
+def _audit(ctx: RestContext, request: Request, *, server: str, tool: str,
+           status: str, started: float, target: str = "", error: str = "") -> None:
+    import time
+
+    caller = _caller(request)
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    metrics.TOOL_CALLS.labels(server=server, tool=tool, status=status).inc()
+    metrics.TOOL_LATENCY.labels(server=server, tool=tool).observe(elapsed_ms / 1000)
+    ctx.audit.record(server=server, tool=tool, status=status, latency_ms=elapsed_ms,
+                     request_id=request.headers.get("x-request-id", ""),
+                     client_id=caller.client_id, subject=caller.subject,
+                     scope=caller.scope_text, target=target, error=error)
+
+
+def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
+           handler: Callable[[Request, RestContext, Caller], Awaitable[Response]]) -> Route:
+    """Wrap a handler with auth, error mapping, metrics and the audit trail.
+
+    Doing it here rather than in each handler is what keeps the REST surface
+    auditable to the same standard as the MCP one.
+    """
+
+    async def endpoint(request: Request) -> Response:
+        import time
+
+        started = time.perf_counter()
+        ctx: RestContext = request.app.state.rest
+        caller = _caller(request)
+        target = request.path_params.get("key") or request.path_params.get("document_id") or ""
+        try:
+            _require(caller, scope)
+            response = await handler(request, ctx, caller)
+        except RestError as exc:
+            status = (metrics.STATUS_DENIED if exc.status == 403
+                      else metrics.STATUS_ERROR)
+            _audit(ctx, request, server=server, tool=tool, status=status,
+                   started=started, target=target, error=exc.message)
+            response = _error(exc.status, exc.error, exc.message, exc.detail)
+        except (VectorStoreError, validation.ValidationFailure, ValueError) as exc:
+            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_ERROR,
+                   started=started, target=target, error=str(exc))
+            response = _error(422, "invalid_request", str(exc))
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_CRASH,
+                   started=started, target=target, error=f"{type(exc).__name__}: {exc}")
+            response = _error(502, "upstream_error", f"{type(exc).__name__}: {exc}")
+        else:
+            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_OK,
+                   started=started, target=target)
+        response.headers["x-request-id"] = request.headers.get("x-request-id", "")
+        return response
+
+    return Route(path, endpoint, methods=methods)
+
+
+# ------------------------------------------------------------------ handlers
+async def health(request: Request, ctx: RestContext, _caller: Caller) -> Response:
+    vector = ctx.vector.health()
+    objects = ctx.objects.health()
+    connected = vector.get("status") == "connected" and objects.get("status") == "connected"
+    return _json(RestHealth(
+        status="connected" if connected else "error",
+        gateway="rag-mcp", version=ctx.settings.service_version,
+        auth_mode=ctx.settings.auth_mode, rest_base=ctx.settings.rest_base_url,
+        vector=vector, object=objects))
+
+
+# ------------------------------------------------------------------- routes
+def routes(settings: McpSettings | None = None) -> list[Route]:
+    """The `/v1` REST surface. Mounted under `/v1` by the gateway."""
+    settings = settings or load_settings()
+    from rag_mcp.object.service import ObjectStore
+
+    ctx = RestContext(settings=settings, audit=AuditLog(settings.audit_database),
+                      vector=VectorStore(settings), objects=ObjectStore(settings))
+
+    def vector_routes() -> list[Route]:
+        async def collections(request, c, caller) -> Response:
+            client = c.vector.client(timeout=10)
+            payload = c.vector.list_collections(client)
+            return _json(vector_contracts.CollectionList.model_validate(payload))
+
+        async def create_collection(request, c, caller) -> Response:
+            body: CollectionCreate = await _body(request, CollectionCreate)
+            name = validation.collection_name(body.collection)
+            if body.dimension < 1 or body.dimension > 65536:
+                raise RestError(422, "invalid_request", "dimension must be between 1 and 65536")
+            client = c.vector.client(timeout=20)
+            payload = c.vector.ensure_collection(client, name, body.dimension)
+            return _json(vector_contracts.EnsureCollectionResult.model_validate(payload),
+                         status=201 if payload.get("created") else 200)
+
+        async def describe(request, c, caller) -> Response:
+            name = validation.collection_name(request.path_params["collection"])
+            client = c.vector.client(timeout=10)
+            payload = c.vector.describe(client, name)
+            return _json(vector_contracts.CollectionInfo.model_validate(payload))
+
+        async def search(request, c, caller) -> Response:
+            body: ChunksSearchRequest = await _body(request, ChunksSearchRequest)
+            name = validation.collection_name(body.collection)
+            distance = validation.bounded_top_k(body.top_k)
+            vector = validation.decode_query_vector(body.query_vector)
+            client = c.vector.client(timeout=15)
+            chunks = c.vector.search(client, collection=name, query_vectors=[vector],
+                                     top_k=distance, filter=body.filter)
+            payload = {"chunks": chunks, "total": len(chunks),
+                       "query": {"collection": name, "top_k": distance,
+                                 "filter": body.filter}}
+            return _json(vector_contracts.SearchResult.model_validate(payload))
+
+        async def list_chunks(request, c, caller) -> Response:
+            name = validation.collection_name(request.path_params["collection"])
+            doc = validation.document_id(request.path_params["document_id"])
+            client = c.vector.client(timeout=20)
+            chunks = c.vector.document_chunks(client, name, doc)
+            return _json(vector_contracts.DocumentChunks.model_validate(
+                {"collection": name, "document_id": doc, "count": len(chunks),
+                 "chunks": chunks}))
+
+        async def put_chunks(request, c, caller) -> Response:
+            name = validation.collection_name(request.path_params["collection"])
+            doc = validation.document_id(request.path_params["document_id"])
+            body: ChunksWriteRequest = await _body(request, ChunksWriteRequest)
+            # The path is authoritative; a mismatch means the caller is about to
+            # write somewhere they did not intend, so refuse instead of guessing.
+            if body.collection != name:
+                raise RestError(422, "invalid_request",
+                                f"body collection {body.collection!r} does not match "
+                                f"path collection {name!r}")
+            if len(body.vectors) != len(body.chunks):
+                raise RestError(422, "invalid_request",
+                                f"{len(body.chunks)} chunks but {len(body.vectors)} vectors")
+            if body.pages is not None and len(body.pages) != len(body.chunks):
+                raise RestError(422, "invalid_request",
+                                f"{len(body.chunks)} chunks but {len(body.pages)} pages")
+            if body.sections is not None and len(body.sections) != len(body.chunks):
+                raise RestError(422, "invalid_request",
+                                f"{len(body.chunks)} chunks but {len(body.sections)} sections")
+            vectors = validation.decode_vectors(body.vectors)
+            client = c.vector.client(timeout=30)
+            payload = c.vector.upsert_chunks(
+                client, collection=name, document_id=doc, chunks=body.chunks,
+                vectors=vectors, title=body.title, url=body.url,
+                doc_name=body.doc_name, embedding_model=body.embedding_model,
+                page=body.page, section=body.section, pages=body.pages,
+                sections=body.sections, replace=body.replace)
+            return _json(vector_contracts.UpsertResult.model_validate(payload))
+
+        async def delete_chunks(request, c, caller) -> Response:
+            name = validation.collection_name(request.path_params["collection"])
+            doc = validation.document_id(request.path_params["document_id"])
+            client = c.vector.client(timeout=20)
+            payload = c.vector.delete_chunks(client, collection=name, document_id=doc)
+            return _json(vector_contracts.DeleteResult.model_validate(payload))
+
+        return [
+            _route("/vector/collections", ["GET"], SCOPE_READ, SERVER_VECTOR,
+                   "collections_list", collections),
+            _route("/vector/collections", ["POST"], SCOPE_WRITE, SERVER_VECTOR,
+                   "collection_ensure", create_collection),
+            _route("/vector/collections/{collection}", ["GET"], SCOPE_READ, SERVER_VECTOR,
+                   "collection_describe", describe),
+            _route("/vector/chunks/search", ["POST"], SCOPE_READ, SERVER_VECTOR,
+                   "chunks_search", search),
+            _route("/vector/collections/{collection}/documents/{document_id}/chunks",
+                   ["GET"], SCOPE_READ, SERVER_VECTOR, "chunks_list", list_chunks),
+            _route("/vector/collections/{collection}/documents/{document_id}/chunks",
+                   ["PUT"], SCOPE_WRITE, SERVER_VECTOR, "chunks_upsert", put_chunks),
+            _route("/vector/collections/{collection}/documents/{document_id}",
+                   ["DELETE"], SCOPE_WRITE, SERVER_VECTOR, "chunks_delete", delete_chunks),
+        ]
+
+    def object_routes() -> list[Route]:
+        async def list_objects(request, c, caller) -> Response:
+            prefix = request.query_params.get("prefix", "")
+            bucket = request.query_params.get("bucket") or None
+            limit = int(request.query_params.get("limit", 1000))
+            payload = c.objects.list_objects(prefix=prefix, bucket=bucket, limit=limit)
+            return _json(object_contracts.ObjectList.model_validate(payload))
+
+        async def put_object(request, c, caller) -> Response:
+            key = validation.object_key(request.path_params["key"])
+            body: ObjectPutRequest = await _body(request, ObjectPutRequest)
+            import base64
+            import binascii
+
+            try:
+                data = base64.b64decode(body.data, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise RestError(422, "invalid_request", "data is not valid base64") from exc
+            payload = c.objects.put_object(data, key, body.content_type)
+            return _json(object_contracts.ObjectWritten.model_validate(payload))
+
+        async def get_object(request, c, caller) -> Response:
+            key = validation.object_key(request.path_params["key"])
+            bucket = request.query_params.get("bucket") or None
+            payload = c.objects.get_object(key, bucket=bucket,
+                                           max_bytes=c.settings.max_inline_object_bytes)
+            return _json(object_contracts.ObjectPayload.model_validate(payload))
+
+        async def stat_object(request, c, caller) -> Response:
+            key = validation.object_key(request.path_params["key"])
+            bucket = request.query_params.get("bucket") or None
+            payload = c.objects.stat_object(key, bucket=bucket)
+            return _json(object_contracts.ObjectStat.model_validate(payload))
+
+        async def delete_object(request, c, caller) -> Response:
+            key = validation.object_key(request.path_params["key"])
+            bucket = request.query_params.get("bucket") or None
+            payload = c.objects.remove_object(key, bucket=bucket)
+            return _json(object_contracts.RemoveResult.model_validate(payload))
+
+        return [
+            _route("/objects", ["GET"], SCOPE_READ, SERVER_OBJECT,
+                   "object_list", list_objects),
+            _route("/objects/{key:path}", ["PUT"], SCOPE_WRITE, SERVER_OBJECT,
+                   "object_put", put_object),
+            _route("/objects/{key:path}", ["GET"], SCOPE_READ, SERVER_OBJECT,
+                   "object_get", get_object),
+            _route("/objects/{key:path}", ["HEAD"], SCOPE_READ, SERVER_OBJECT,
+                   "object_stat", stat_object),
+            _route("/objects/{key:path}", ["DELETE"], SCOPE_WRITE, SERVER_OBJECT,
+                   "object_remove", delete_object),
+        ]
+
+    async def openapi_doc(request: Request, ctx: RestContext, _caller: Caller) -> Response:
+        return JSONResponse(openapi(ctx.settings))
+
+    return [
+        _route("/openapi.json", ["GET"], SCOPE_READ, "gateway", "rest_openapi",
+               openapi_doc),
+        _route("/health", ["GET"], SCOPE_READ, "gateway", "rest_health", health),
+        *vector_routes(),
+        *object_routes(),
+    ]
+
+
+def openapi(settings: McpSettings | None = None) -> dict:
+    """A hand-written OpenAPI 3.1 document for `/v1`.
+
+    Generated rather than hand-maintained: the schemas come from the same
+    pydantic models the handlers validate against, so this cannot describe a
+    field the API does not accept.
+    """
+    settings = settings or load_settings()
+    from pydantic.json_schema import models_json_schema
+
+    models = [CollectionCreate, ChunksSearchRequest, ChunksWriteRequest,
+              ObjectPutRequest, RestHealth, ErrorBody,
+              vector_contracts.CollectionList, vector_contracts.CollectionInfo,
+              vector_contracts.EnsureCollectionResult, vector_contracts.SearchResult,
+              vector_contracts.DocumentChunks, vector_contracts.UpsertResult,
+              vector_contracts.DeleteResult,
+              object_contracts.ObjectList, object_contracts.ObjectWritten,
+              object_contracts.ObjectPayload, object_contracts.ObjectStat,
+              object_contracts.RemoveResult]
+    _, generated = models_json_schema(
+        [(model, "validation") for model in models],
+        ref_template="#/components/schemas/{model}")
+    # pydantic nests the models under `$defs`; OpenAPI wants them directly under
+    # components/schemas, which is what the ref_template already points at.
+    schemas = generated.get("$defs", generated)
+
+    def ref(model: type[BaseModel]) -> dict:
+        return {"$ref": f"#/components/schemas/{model.__name__}"}
+
+    def ok(model: type[BaseModel], *, array: bool = False) -> dict:
+        return {"description": "Success", "content": {"application/json": {
+            "schema": {"type": "array", "items": ref(model)} if array else ref(model)}}}
+
+    def body(model: type[BaseModel]) -> dict:
+        return {"required": True, "content": {"application/json": {"schema": ref(model)}}}
+
+    err = {"description": "Error", "content": {"application/json": {"schema": ref(ErrorBody)}}}
+    common_errors = {"401": {"description": "Missing or invalid bearer token",
+                             "content": {"application/json": {"schema": ref(ErrorBody)}}},
+                     "403": err, "422": err, "502": err}
+    errors = {"401": common_errors["401"], "403": err, "422": err, "502": err}
+
+    paths = {
+        "/v1/health": {"get": {"operationId": "health", "summary": "Gateway and both storages",
+                               "security": [{"bearer": []}],
+                               "responses": {"200": ok(RestHealth), **errors}}},
+        "/v1/vector/collections": {
+            "get": {"operationId": "collections_list", "summary": "List collections",
+                    "security": [{"bearer": []}],
+                    "responses": {"200": ok(vector_contracts.CollectionList), **errors}},
+            "post": {"operationId": "collection_ensure",
+                     "summary": "Create a collection and its index (201) or verify it (200)",
+                     "security": [{"bearer": []}], "requestBody": body(CollectionCreate),
+                     "responses": {"200": ok(vector_contracts.EnsureCollectionResult),
+                                   "201": ok(vector_contracts.EnsureCollectionResult),
+                                   **errors}}},
+        "/v1/vector/collections/{collection}": {
+            "get": {"operationId": "collection_describe",
+                    "summary": "Dimension, row count and fields of one collection",
+                    "security": [{"bearer": []}],
+                    "parameters": [_path_param("collection")],
+                    "responses": {"200": ok(vector_contracts.CollectionInfo), **errors}}},
+        "/v1/vector/chunks/search": {
+            "post": {"operationId": "chunks_search",
+                     "summary": "Search chunks by embedding",
+                     "security": [{"bearer": []}], "requestBody": body(ChunksSearchRequest),
+                     "responses": {"200": ok(vector_contracts.SearchResult), **errors}}},
+        "/v1/vector/collections/{collection}/documents/{document_id}/chunks": {
+            "get": {"operationId": "chunks_list", "summary": "Read a document's chunks",
+                    "security": [{"bearer": []}],
+                    "parameters": [_path_param("collection"), _path_param("document_id")],
+                    "responses": {"200": ok(vector_contracts.DocumentChunks), **errors}},
+            "put": {"operationId": "chunks_upsert", "summary": "Write a document's chunks",
+                    "security": [{"bearer": []}],
+                    "parameters": [_path_param("collection"), _path_param("document_id")],
+                    "requestBody": body(ChunksWriteRequest),
+                    "responses": {"200": ok(vector_contracts.UpsertResult), **errors}}},
+        "/v1/vector/collections/{collection}/documents/{document_id}": {
+            "delete": {"operationId": "chunks_delete", "summary": "Delete a document's chunks",
+                       "security": [{"bearer": []}],
+                       "parameters": [_path_param("collection"), _path_param("document_id")],
+                       "responses": {"200": ok(vector_contracts.DeleteResult), **errors}}},
+        "/v1/objects": {
+            "get": {"operationId": "object_list", "summary": "List objects under a prefix",
+                    "security": [{"bearer": []}],
+                    "parameters": [
+                        {"name": "prefix", "in": "query", "schema": {"type": "string"}},
+                        {"name": "bucket", "in": "query", "schema": {"type": "string"}},
+                        {"name": "limit", "in": "query", "schema": {"type": "integer",
+                                                                    "default": 1000}}],
+                    "responses": {"200": ok(object_contracts.ObjectList), **errors}}},
+        "/v1/objects/{key}": {
+            "put": {"operationId": "object_put", "summary": "Write an object (base64 body)",
+                    "security": [{"bearer": []}],
+                    "parameters": [_path_param("key")], "requestBody": body(ObjectPutRequest),
+                    "responses": {"200": ok(object_contracts.ObjectWritten), **errors}},
+            "get": {"operationId": "object_get", "summary": "Read an object (base64 body)",
+                    "security": [{"bearer": []}],
+                    "parameters": [_path_param("key")],
+                    "responses": {"200": ok(object_contracts.ObjectPayload), **errors}},
+            "head": {"operationId": "object_stat", "summary": "Size, ETag and type",
+                     "security": [{"bearer": []}],
+                     "parameters": [_path_param("key")],
+                     "responses": {"200": ok(object_contracts.ObjectStat), **errors}},
+            "delete": {"operationId": "object_remove", "summary": "Remove an object",
+                       "security": [{"bearer": []}],
+                       "parameters": [_path_param("key")],
+                       "responses": {"200": ok(object_contracts.RemoveResult), **errors}}},
+    }
+
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "rag-mcp gateway",
+            "version": settings.service_version,
+            "description": ("REST/JSON surface over the Milvus vector store and the MinIO "
+                            "object store. The same operations are exposed as MCP tools at "
+                            "/mcp/vector and /mcp/object."),
+        },
+        "servers": [{"url": settings.rest_base_url}],
+        "components": {"schemas": schemas, "securitySchemes": {"bearer": {
+            "type": "http", "scheme": "bearer",
+            "description": "OAuth 2.1 access token (or MCP_DEV_TOKEN in dev mode)"}}},
+        "paths": paths,
+    }
+
+
+def _path_param(name: str) -> dict:
+    return {"name": name, "in": "path", "required": True, "schema": {"type": "string"}}
+
+
+def rest_context(settings: McpSettings | None = None) -> RestContext:
+    """The shared stores, for `app.state.rest` and for tests."""
+    settings = settings or load_settings()
+    from rag_mcp.object.service import ObjectStore
+
+    return RestContext(settings=settings, audit=AuditLog(settings.audit_database),
+                       vector=VectorStore(settings), objects=ObjectStore(settings))

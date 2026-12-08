@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rag-mcp"
+version = "0.1.0"
+description = "MCP + REST gateway over Milvus and MinIO, deployable independently of any RAG application."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "SimpleRAG" }]
+classifiers = [
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+# The runtime set is deliberately the storage + transport stack only: no
+# openai, no markitdown, no pymupdf. That is what lets a RAG application install
+# this wheel without inheriting the workbench's dependencies.
+dependencies = [
+    "mcp>=2.3,<3",
+    "prometheus-client>=0.20,<1",
+    "pymilvus>=2.5,<3",
+    "minio>=7.2,<8",
+    "numpy>=1.26",
+    "pydantic>=2.7,<3",
+    "python-dotenv>=1,<2",
+    "uvicorn[standard]>=0.30,<1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[project.urls]
+Homepage = "https://github.com/SeafaringMomo/rag_mcp"
+
+[project.scripts]
+# One entry point starts both services and the gateway. The gateway is not an
+# optional add-on: it is the only thing that terminates auth and routes the
+# two MCP mounts, so shipping the services without it would deploy an open
+# storage endpoint.
+mcp-gateway = "rag_mcp.gateway.main:main"
+# `python -m rag_mcp.gateway.main` works too (guarded in the module).
+
+# Standard src-less layout: `rag_mcp/` beside this file is the package, so the
+# repository can be run and tested from its root.
+[tool.setuptools]
+packages = ["rag_mcp", "rag_mcp.sdk", "rag_mcp.vector",
+            "rag_mcp.object", "rag_mcp.gateway", "rag_mcp.rest"]
+
+[tool.setuptools.package-data]
+rag_mcp = ["INTERFACE.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

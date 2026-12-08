@@ -1,0 +1,186 @@
+"""MinIO-backed object store: buckets, objects, listings and presigned URLs.
+
+MCP is JSON-RPC, so large binaries never travel through it. Small artifacts
+(conversion JSON/Markdown, single images) are inlined as base64; originals and
+ZIP downloads get a presigned URL and the bytes move directly between client and
+MinIO.
+"""
+from __future__ import annotations
+
+import base64
+import io
+import logging
+from datetime import datetime, timedelta
+
+import urllib3
+from minio import Minio
+from minio.error import S3Error
+
+from rag_mcp.sdk.settings import McpSettings, StorageEndpoints, load_settings
+
+logger = logging.getLogger(__name__)
+
+
+class ObjectStoreError(RuntimeError):
+    """A storage failure with a message the caller can act on."""
+
+
+def _http_pool(connect: float = 5, read: float = 30, retries: int = 1) -> urllib3.PoolManager:
+    return urllib3.PoolManager(
+        timeout=urllib3.util.Timeout(connect=connect, read=read),
+        retries=urllib3.util.Retry(total=retries, backoff_factor=0.2,
+                                   status_forcelist=[500, 502, 503, 504]))
+
+
+class ObjectStore:
+    def __init__(self, settings: McpSettings | None = None,
+                 endpoints: StorageEndpoints | None = None):
+        self.settings = settings or load_settings()
+        self.endpoints = endpoints or StorageEndpoints(self.settings)
+
+    # ------------------------------------------------------------ client
+    def client(self, *, probe: bool = False) -> Minio:
+        # A bounded pool: MinIO's defaults can retry for minutes when the host is down.
+        http_client = _http_pool(connect=3, read=5, retries=0) if probe else None
+        kwargs = {"http_client": http_client} if http_client is not None else {}
+        return Minio(self.endpoints.minio_endpoint(),
+                     access_key=self.settings.minio_access_key,
+                     secret_key=self.settings.minio_secret_key,
+                     secure=self.settings.minio_secure, **kwargs)
+
+    def ensure_bucket(self, store: Minio | None = None, bucket: str | None = None,
+                      probe: bool = False) -> tuple[Minio, bool]:
+        """Return a client and the configured bucket, creating the bucket if absent."""
+        store = store or self.client(probe=probe)
+        name = bucket or self.settings.minio_bucket
+        if store.bucket_exists(name):
+            return store, False
+        store.make_bucket(name)
+        logger.info("MinIO bucket created name=%s endpoint=%s", name, self.endpoints.minio_endpoint())
+        return store, True
+
+    # ------------------------------------------------------------ write
+    def put_object(self, data: bytes, key: str, content_type: str = "application/octet-stream",
+                   bucket: str | None = None) -> dict:
+        name = bucket or self.settings.minio_bucket
+        store, _ = self.ensure_bucket(bucket=name)
+        try:
+            result = store.put_object(name, key, io.BytesIO(data), length=len(data),
+                                      content_type=content_type)
+        except S3Error as exc:
+            raise ObjectStoreError(f"MinIO put failed for {key}: {exc}") from exc
+        logger.info("MinIO object written key=%s bytes=%d", key, len(data))
+        return {"bucket": name, "key": key, "size": len(data),
+                "etag": getattr(result, "etag", "") or ""}
+
+    def remove_object(self, key: str, bucket: str | None = None) -> dict:
+        name = bucket or self.settings.minio_bucket
+        try:
+            self.client().remove_object(name, key)
+        except S3Error as exc:
+            raise ObjectStoreError(f"MinIO remove failed for {key}: {exc}") from exc
+        logger.info("MinIO object removed key=%s", key)
+        return {"bucket": name, "removed": 1, "keys": [key]}
+
+    def remove_prefix(self, prefix: str, bucket: str | None = None, limit: int = 1000) -> dict:
+        name = bucket or self.settings.minio_bucket
+        store = self.client()
+        removed: list[str] = []
+        try:
+            for entry in store.list_objects(name, prefix=prefix, recursive=True):
+                if len(removed) >= limit:
+                    break
+                store.remove_object(name, entry.object_name)
+                removed.append(entry.object_name)
+        except S3Error as exc:
+            raise ObjectStoreError(f"MinIO prefix removal failed for {prefix}: {exc}") from exc
+        logger.info("MinIO prefix removed prefix=%s count=%d", prefix, len(removed))
+        return {"bucket": name, "removed": len(removed), "keys": removed}
+
+    # ------------------------------------------------------------- read
+    def stat_object(self, key: str, bucket: str | None = None) -> dict:
+        name = bucket or self.settings.minio_bucket
+        try:
+            stat = self.client().stat_object(name, key)
+        except S3Error as exc:
+            raise ObjectStoreError(f"MinIO stat failed for {key}: {exc}") from exc
+        modified = getattr(stat, "last_modified", None)
+        return {"bucket": name, "key": key, "size": int(getattr(stat, "size", 0) or 0),
+                "etag": getattr(stat, "etag", "") or "",
+                "content_type": getattr(stat, "content_type", "") or "",
+                "last_modified": modified.isoformat() if isinstance(modified, datetime) else None}
+
+    def get_object(self, key: str, bucket: str | None = None,
+                   max_bytes: int | None = None) -> dict:
+        """Read a whole object, enforcing an inline size ceiling."""
+        name = bucket or self.settings.minio_bucket
+        store = self.client()
+        try:
+            stat = store.stat_object(name, key)
+            size = int(getattr(stat, "size", 0) or 0)
+            content_type = getattr(stat, "content_type", "") or ""
+            if max_bytes is not None and size > max_bytes:
+                raise ObjectStoreError(
+                    f"object {key} is {size} bytes, above the {max_bytes}-byte inline limit; "
+                    "use presign_get for large objects")
+            response = store.get_object(name, key)
+            try:
+                payload = response.read()
+            finally:
+                response.close()
+                response.release_conn()
+        except S3Error as exc:
+            raise ObjectStoreError(f"MinIO get failed for {key}: {exc}") from exc
+        return {"bucket": name, "key": key, "size": len(payload),
+                "content_type": content_type, "encoding": "base64",
+                "data": base64.b64encode(payload).decode("ascii"), "truncated": False}
+
+    def list_objects(self, prefix: str = "", bucket: str | None = None,
+                     limit: int = 1000) -> dict:
+        name = bucket or self.settings.minio_bucket
+        store = self.client()
+        objects = []
+        truncated = False
+        try:
+            for entry in store.list_objects(name, prefix=prefix, recursive=True):
+                if len(objects) >= limit:
+                    truncated = True
+                    break
+                modified = getattr(entry, "last_modified", None)
+                objects.append({
+                    "key": entry.object_name,
+                    "size": int(getattr(entry, "size", 0) or 0),
+                    "etag": getattr(entry, "etag", "") or "",
+                    "last_modified": modified.isoformat() if isinstance(modified, datetime) else None,
+                })
+        except S3Error as exc:
+            raise ObjectStoreError(f"MinIO list failed for prefix {prefix}: {exc}") from exc
+        return {"bucket": name, "prefix": prefix, "count": len(objects),
+                "truncated": truncated, "objects": objects}
+
+    def presign(self, key: str, method: str = "GET", bucket: str | None = None,
+                expires_in: int | None = None) -> dict:
+        name = bucket or self.settings.minio_bucket
+        ttl = timedelta(seconds=expires_in or self.settings.presign_ttl)
+        store = self.client()
+        try:
+            if method.upper() == "PUT":
+                url = store.presigned_put_object(name, key, expires=ttl)
+            else:
+                url = store.presigned_get_object(name, key, expires=ttl)
+        except S3Error as exc:
+            raise ObjectStoreError(f"MinIO presign failed for {key}: {exc}") from exc
+        return {"bucket": name, "key": key, "url": url,
+                "method": method.upper(), "expires_in": int(ttl.total_seconds())}
+
+    def health(self) -> dict:
+        endpoint = self.endpoints.minio_endpoint()
+        bucket = self.settings.minio_bucket
+        try:
+            store, _ = self.ensure_bucket(probe=True)
+            buckets = [b.name for b in store.list_buckets()]
+            return {"status": "connected", "endpoint": endpoint, "bucket": bucket,
+                    "buckets": buckets}
+        except Exception as exc:
+            return {"status": "error", "endpoint": endpoint, "bucket": bucket,
+                    "error": str(exc)[:300]}
