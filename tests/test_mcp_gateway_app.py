@@ -18,10 +18,10 @@ from rag_store.gateway import main as gateway_main
 from rag_store.gateway.consent import consent_endpoint
 from rag_store.gateway.oauth_provider import SimpleOAuthProvider
 from rag_store.gateway.store import OAuthStore
-from rag_store.sdk.settings import McpSettings
+from rag_store.sdk.settings import Settings
 
 
-def settings_for(tmp_path: Path, **overrides) -> McpSettings:
+def settings_for(tmp_path: Path, **overrides) -> Settings:
     base = dict(
         gateway_host="127.0.0.1", gateway_port=8765, public_url="",
         auth_mode="dev", dev_token="test-token",
@@ -37,7 +37,7 @@ def settings_for(tmp_path: Path, **overrides) -> McpSettings:
         neo4j_uri="bolt://127.0.0.1:7687", neo4j_user="neo4j",
         neo4j_password="pw", neo4j_database="neo4j", neo4j_workspace="")
     base.update(overrides)
-    return McpSettings(**base)
+    return Settings(**base)
 
 
 class FakeService:

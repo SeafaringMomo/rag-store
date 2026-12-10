@@ -109,7 +109,7 @@ class SimpleOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
         expired.
         """
         if not self._admin_password:
-            raise PermissionError("MCP_ADMIN_PASSWORD is not configured; token issuance is disabled")
+            raise PermissionError("RAG_STORE_ADMIN_PASSWORD is not configured; token issuance is disabled")
         if not hmac.compare_digest(password or "", self._admin_password):
             raise PermissionError("incorrect administrator password")
         record = self.store.take_pending(request_id)

@@ -1,7 +1,7 @@
-"""Prometheus metrics shared by every MCP service.
+"""Prometheus metrics shared by every backend and protocol surface.
 
-The registry is per-process and module-level: one gateway process serving both
-MCP services exposes a single `/metrics` endpoint covering all of them.
+The registry is per-process and module-level: one gateway process serving three
+backends over REST and MCP exposes a single `/metrics` endpoint covering all.
 """
 from __future__ import annotations
 
@@ -12,32 +12,32 @@ from prometheus_client import CollectorRegistry, Counter, Histogram, generate_la
 REGISTRY = CollectorRegistry()
 
 TOOL_CALLS = Counter(
-    "mcp_tool_calls_total",
+    "rag_store_tool_calls_total",
     "MCP tool invocations",
     labelnames=("server", "tool", "status"),
     registry=REGISTRY,
 )
 TOOL_LATENCY = Histogram(
-    "mcp_tool_latency_seconds",
+    "rag_store_tool_latency_seconds",
     "MCP tool latency",
     labelnames=("server", "tool"),
     buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
     registry=REGISTRY,
 )
 AUTH_FAILURES = Counter(
-    "mcp_auth_failures_total",
+    "rag_store_auth_failures_total",
     "Rejected authentication / authorization attempts",
     labelnames=("reason",),
     registry=REGISTRY,
 )
 SCHEMA_VIOLATIONS = Counter(
-    "mcp_schema_violations_total",
+    "rag_store_schema_violations_total",
     "Tool results that failed output schema validation",
     labelnames=("server", "tool"),
     registry=REGISTRY,
 )
 HTTP_REQUESTS = Counter(
-    "mcp_http_requests_total",
+    "rag_store_http_requests_total",
     "HTTP requests handled by the gateway",
     labelnames=("path", "method", "status"),
     registry=REGISTRY,

@@ -23,7 +23,7 @@ from typing import Any, Iterable
 from neo4j import Driver, GraphDatabase
 from neo4j.exceptions import AuthError, Neo4jError, ServiceUnavailable
 
-from rag_store.sdk.settings import McpSettings, load_settings
+from rag_store.sdk.settings import Settings, load_settings
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,7 @@ def _escape_label(label: str) -> str:
 
 
 class GraphStore:
-    def __init__(self, settings: McpSettings | None = None,
+    def __init__(self, settings: Settings | None = None,
                  driver: Driver | None = None):
         self.settings = settings or load_settings()
         self._driver = driver

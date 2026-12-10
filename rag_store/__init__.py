@@ -1,7 +1,7 @@
 """REST-first storage gateway over Milvus, MinIO and Neo4j.
 
 `rag_store` is a standalone service: a RAG application reaches it over HTTP
-through the gateway and never imports it. See `INTERFACE.md` for the contract.
+through the gateway and never imports it. See `docs/API.md` for the contract.
 
 Layout:
 

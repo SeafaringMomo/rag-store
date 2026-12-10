@@ -36,7 +36,7 @@ from rag_store.sdk import metrics, validation
 from rag_store.sdk.audit import AuditLog
 from rag_store.sdk.auth import (SCOPE_READ, SCOPE_WRITE, Caller, ERROR_UNAUTHORIZED,
                                  caller_from_token)
-from rag_store.sdk.settings import McpSettings, load_settings
+from rag_store.sdk.settings import Settings, load_settings
 from rag_store.vector import contracts as vector_contracts
 from rag_store.vector.service import VectorStore, VectorStoreError
 
@@ -136,7 +136,7 @@ class RestError(Exception):
 class RestContext:
     """What every handler is given: the configured settings and the audit log."""
 
-    settings: McpSettings
+    settings: Settings
     audit: AuditLog
     vector: VectorStore
     objects: Any  # ObjectStore, imported lazily to keep startup cheap
@@ -261,7 +261,7 @@ async def health(request: Request, ctx: RestContext, _caller: Caller) -> Respons
 
 
 # ------------------------------------------------------------------- routes
-def routes(settings: McpSettings | None = None) -> list[Route]:
+def routes(settings: Settings | None = None) -> list[Route]:
     """The `/v1` REST surface. Mounted under `/v1` by the gateway."""
     settings = settings or load_settings()
     ctx = rest_context(settings)
@@ -574,7 +574,7 @@ def routes(settings: McpSettings | None = None) -> list[Route]:
     ]
 
 
-def openapi(settings: McpSettings | None = None) -> dict:
+def openapi(settings: Settings | None = None) -> dict:
     """A hand-written OpenAPI 3.1 document for `/v1`.
 
     Generated rather than hand-maintained: the schemas come from the same
@@ -789,7 +789,7 @@ def openapi(settings: McpSettings | None = None) -> dict:
         "servers": [{"url": settings.rest_base_url}],
         "components": {"schemas": schemas, "securitySchemes": {"bearer": {
             "type": "http", "scheme": "bearer",
-            "description": "OAuth 2.1 access token (or MCP_DEV_TOKEN in dev mode)"}}},
+            "description": "OAuth 2.1 access token (or RAG_STORE_DEV_TOKEN in dev mode)"}}},
         "paths": paths,
     }
 
@@ -798,7 +798,7 @@ def _path_param(name: str) -> dict:
     return {"name": name, "in": "path", "required": True, "schema": {"type": "string"}}
 
 
-def rest_context(settings: McpSettings | None = None) -> RestContext:
+def rest_context(settings: Settings | None = None) -> RestContext:
     """The shared stores, for `app.state.rest` and for tests."""
     settings = settings or load_settings()
     from rag_store.graph.service import GraphStore

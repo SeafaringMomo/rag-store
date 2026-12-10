@@ -9,10 +9,10 @@ production).
 
 Env naming
 ----------
-Canonical names are `RAG_STORE_*` for gateway knobs and the backend's own names
-(`MILVUS_*`, `MINIO_*`, `NEO4J_*`) for endpoints. The pre-rename `MCP_*` names
-are still read as a fallback for one release, so an existing `.env` keeps
-working; new deployments should use the canonical names.
+`RAG_STORE_*` for gateway knobs; the backend's own names (`MILVUS_*`, `MINIO_*`,
+`NEO4J_*`) for endpoints. The pre-rename `MCP_*` names are gone: a deployment
+still on them gets the documented defaults, which is a visible failure rather
+than a silent half-rename.
 """
 from __future__ import annotations
 
@@ -24,26 +24,23 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 
-def _env(*names: str, default: str = "") -> str:
-    """First non-empty value among `names`, read in order.
+def _env(name: str, default: str = "") -> str:
+    """Read `name`, treating an empty or whitespace value as unset.
 
-    The rename from `MCP_*` to `RAG_STORE_*` cannot break a deployment in one
-    step, so callers pass the new name first and the old one second.
+    An `.env` template copied with `KEY=` left blank must fall back to the
+    default, not configure the empty string.
     """
-    for name in names:
-        value = os.getenv(name)
-        if value is not None and value.strip() != "":
-            return value
-    return default
+    value = os.getenv(name)
+    return default if value is None or value.strip() == "" else value
 
 
-def _bool(name: str, default: bool = False, *aliases: str) -> bool:
-    return _env(name, *aliases, default=str(default)).lower() in {"1", "true", "yes", "on"}
+def _bool(name: str, default: bool = False) -> bool:
+    return _env(name, str(default)).lower() in {"1", "true", "yes", "on"}
 
 
-def _int(name: str, default: int, *aliases: str) -> int:
+def _int(name: str, default: int) -> int:
     try:
-        return int(_env(name, *aliases, default=str(default)))
+        return int(_env(name, str(default)))
     except ValueError:
         return default
 
@@ -62,7 +59,7 @@ def _home() -> Path:
     depending on how the process was launched, which is unacceptable once the
     files live on a mounted volume.
     """
-    explicit = _env("RAG_STORE_HOME", "RAG_MCP_HOME").strip()
+    explicit = _env("RAG_STORE_HOME").strip()
     if explicit:
         return Path(explicit).expanduser().resolve()
     if (PACKAGE_ROOT / "pyproject.toml").is_file():
@@ -71,11 +68,11 @@ def _home() -> Path:
 
 
 PROJECT_ROOT = _home()
-load_dotenv(_env("RAG_STORE_ENV_FILE", "RAG_MCP_ENV_FILE") or (PROJECT_ROOT / ".env"))
+load_dotenv(_env("RAG_STORE_ENV_FILE") or (PROJECT_ROOT / ".env"))
 
 
-def _project_path(name: str, default: str, *aliases: str) -> Path:
-    raw = Path(_env(name, *aliases, default=default)).expanduser()
+def _project_path(name: str, default: str) -> Path:
+    raw = Path(_env(name, default)).expanduser()
     return raw if raw.is_absolute() else (PROJECT_ROOT / raw).resolve()
 
 
@@ -86,31 +83,26 @@ BACKEND_GRAPH = "graph"
 
 
 @dataclass(frozen=True)
-class McpSettings:
+class Settings:
     # ------------------------------------------------------------- gateway
-    gateway_host: str = _env("RAG_STORE_GATEWAY_HOST", "MCP_GATEWAY_HOST",
-                             default="127.0.0.1")
-    gateway_port: int = _int("RAG_STORE_GATEWAY_PORT", 8765, "MCP_GATEWAY_PORT")
-    public_url: str = _env("RAG_STORE_PUBLIC_URL", "MCP_PUBLIC_URL")
-    auth_mode: str = _env("RAG_STORE_AUTH_MODE", "MCP_AUTH_MODE", default="dev")
-    dev_token: str = _env("RAG_STORE_DEV_TOKEN", "MCP_DEV_TOKEN", default="dev-token")
-    dev_scopes: str = _env("RAG_STORE_DEV_SCOPES", "MCP_DEV_SCOPES",
-                           default="rag:read,rag:write,rag:admin")
-    admin_password: str = _env("RAG_STORE_ADMIN_PASSWORD", "MCP_ADMIN_PASSWORD")
-    access_token_ttl: int = _int("RAG_STORE_TOKEN_TTL", 3600, "MCP_TOKEN_TTL")
-    refresh_token_ttl: int = _int("RAG_STORE_REFRESH_TTL", 30 * 24 * 3600,
-                                  "MCP_REFRESH_TTL")
-    max_body_bytes: int = _int("RAG_STORE_MAX_BODY_MB", 8, "MCP_MAX_BODY_MB") * 1024 * 1024
-    max_inline_object_bytes: int = (_int("RAG_STORE_MAX_INLINE_KB", 1024,
-                                         "MCP_MAX_INLINE_KB") * 1024)
-    presign_ttl: int = _int("RAG_STORE_PRESIGN_TTL", 900, "MCP_PRESIGN_TTL")
-    service_version: str = _env("RAG_STORE_SERVICE_VERSION", "MCP_SERVICE_VERSION",
-                                default="0.2.0")
+    gateway_host: str = _env("RAG_STORE_GATEWAY_HOST", "127.0.0.1")
+    gateway_port: int = _int("RAG_STORE_GATEWAY_PORT", 8765)
+    public_url: str = _env("RAG_STORE_PUBLIC_URL")
+    auth_mode: str = _env("RAG_STORE_AUTH_MODE", "dev")
+    dev_token: str = _env("RAG_STORE_DEV_TOKEN", "dev-token")
+    dev_scopes: str = _env("RAG_STORE_DEV_SCOPES", "rag:read,rag:write,rag:admin")
+    admin_password: str = _env("RAG_STORE_ADMIN_PASSWORD")
+    access_token_ttl: int = _int("RAG_STORE_TOKEN_TTL", 3600)
+    refresh_token_ttl: int = _int("RAG_STORE_REFRESH_TTL", 30 * 24 * 3600)
+    max_body_bytes: int = _int("RAG_STORE_MAX_BODY_MB", 8) * 1024 * 1024
+    max_inline_object_bytes: int = _int("RAG_STORE_MAX_INLINE_KB", 1024) * 1024
+    presign_ttl: int = _int("RAG_STORE_PRESIGN_TTL", 900)
+    service_version: str = _env("RAG_STORE_SERVICE_VERSION", "0.2.0")
     # REST is the primary protocol and is on by default. MCP is a thin adapter
     # kept for MCP-native clients (Claude Desktop, MCP Inspector); it is off
     # unless asked for, so a plain gateway does not pay for session managers.
-    rest_enabled: bool = _bool("RAG_STORE_REST_ENABLED", True, "MCP_REST_ENABLED")
-    mcp_enabled: bool = _bool("RAG_STORE_MCP_ENABLED", False, "MCP_MCP_ENABLED")
+    rest_enabled: bool = _bool("RAG_STORE_REST_ENABLED", True)
+    mcp_enabled: bool = _bool("RAG_STORE_MCP_ENABLED", False)
     # Binding a non-loopback interface is allowed only when explicitly opted in:
     # the gateway terminates bearer tokens and an unencrypted consent form, so
     # container deployments must put TLS in front. See `gateway.main` for the
@@ -119,8 +111,7 @@ class McpSettings:
     # ----------------------------------------------------------------- data
     audit_database: Path = field(
         default_factory=lambda: _project_path("RAG_STORE_AUDIT_DATABASE",
-                                              "data/audit.sqlite3",
-                                              "MCP_AUDIT_DATABASE"))
+                                              "data/audit.sqlite3"))
     # ------------------------------------------------------------- storage
     milvus_uri: str = os.getenv("MILVUS_URI", "")
     milvus_token: str = os.getenv("MILVUS_TOKEN", "")
@@ -136,15 +127,10 @@ class McpSettings:
     neo4j_user: str = os.getenv("NEO4J_USER", "neo4j")
     neo4j_password: str = os.getenv("NEO4J_PASSWORD", "")
     neo4j_database: str = os.getenv("NEO4J_DATABASE", "neo4j")
-    # Node label shared with the query side (LightRAG). Empty means "base",
-    # which is LightRAG's default and must match or the gateway writes to a
-    # label the app never reads.
     # `NEO4J_WORKSPACE` is what LightRAG itself reads; `KB_NEO4J_WORKSPACE` is
     # the name in the deployment template. Both are accepted, LightRAG's wins.
-    neo4j_workspace: str = _env("NEO4J_WORKSPACE", "KB_NEO4J_WORKSPACE",
-                                default="")
-    neo4j_batch_size: int = _int("NEO4J_BATCH_SIZE", 1000,
-                                 "RAG_STORE_NEO4J_BATCH_SIZE")
+    neo4j_workspace: str = _env("NEO4J_WORKSPACE") or _env("KB_NEO4J_WORKSPACE")
+    neo4j_batch_size: int = _int("NEO4J_BATCH_SIZE", 1000)
 
     @property
     def dev_scope_list(self) -> list[str]:
@@ -163,8 +149,8 @@ class McpSettings:
         return (self.neo4j_workspace or "").strip() or "base"
 
 
-def load_settings() -> McpSettings:
-    return McpSettings()
+def load_settings() -> Settings:
+    return Settings()
 
 
 def _split_endpoint(value: str, default_port: int) -> tuple[str, int]:
@@ -190,7 +176,7 @@ class StorageEndpoints:
     application's database file.
     """
 
-    def __init__(self, settings: McpSettings | None = None):
+    def __init__(self, settings: Settings | None = None):
         self.settings = settings or load_settings()
 
     def milvus(self) -> tuple[str, int]:

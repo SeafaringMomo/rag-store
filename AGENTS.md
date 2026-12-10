@@ -22,7 +22,7 @@ rag_store/               Python package (import root)
   graph/               Neo4j backend (entities, :DIRECTED edges, traversal)
   rest/                /v1 REST/JSON surface — the primary protocol
   gateway/             assembly, OAuth 2.1, health, optional MCP mounts
-  INTERFACE.md         the contract an outside team codes against
+docs/API.md            the contract an outside team codes against
 tests/                 in-process contract tests (no backends needed)
 Dockerfile             two-stage build, non-root, /data volume (the release artifact)
 pyproject.toml
@@ -82,7 +82,7 @@ backtick-escaped by `_escape_label` and every value is bound.
 
 **Settings are environment-only.** The SQLite endpoint-override lookup was
 removed: a container must not depend on another application's database. The old
-`MCP_*` names are read as a fallback for one release.
+`MCP_*` names are gone; `Settings` reads `RAG_STORE_*` only.
 
 **Settings are read once, at import.** `rag_store.sdk.settings` loads `.env` at
 module import and `McpSettings` is a frozen dataclass, so tests monkeypatch a
@@ -116,7 +116,7 @@ must stay in sync with this file. The application side has not been renamed yet.
 
 - Python 3.12, type annotations, dataclasses for state.
 - English for code comments, log messages and commit messages. User-facing
-  documentation may be Chinese; `README.md` and `INTERFACE.md` are maintained.
+  documentation may be Chinese; `README.md` and `docs/API.md` are maintained.
 - Package-absolute imports (`from rag_store.sdk import auth`); never import an
   application package such as `simplerag`.
 - Use `logging`, not `print`.
@@ -127,7 +127,7 @@ must stay in sync with this file. The application side has not been renamed yet.
   pin for every bug fix.
 - Contract tests with fakes: the Milvus / MinIO services and the Neo4j driver are
   stubbed, so the suite needs no live storage.
-- `test_interface_document_lists_every_route` keeps `INTERFACE.md` and the
+- `test_api_document_lists_every_route` keeps `docs/API.md` and the
   `/v1` route table in step — a route added to one without the other fails.
 - Every test must assert an observable outcome and must be able to fail.
 

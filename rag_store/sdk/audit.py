@@ -17,7 +17,7 @@ from typing import Any, Iterator
 logger = logging.getLogger(__name__)
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS mcp_audit (
+CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,
     request_id TEXT NOT NULL DEFAULT '',
@@ -34,8 +34,8 @@ CREATE TABLE IF NOT EXISTS mcp_audit (
     error TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT '{}'
 );
-CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit(created_at);
-CREATE INDEX IF NOT EXISTS idx_mcp_audit_tool ON mcp_audit(server, tool);
+CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_log_tool ON audit_log(server, tool);
 """
 
 
@@ -70,7 +70,7 @@ class AuditLog:
         try:
             with self.connection() as conn:
                 conn.execute(
-                    "INSERT INTO mcp_audit(created_at,request_id,server,tool,client_id,"
+                    "INSERT INTO audit_log(created_at,request_id,server,tool,client_id,"
                     "subject,scope,target,status,latency_ms,bytes_in,bytes_out,error,detail) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
         except sqlite3.Error as exc:
@@ -80,5 +80,5 @@ class AuditLog:
     def recent(self, limit: int = 100) -> list[dict]:
         with self.connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM mcp_audit ORDER BY id DESC LIMIT ?", (max(1, limit),))
+                "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (max(1, limit),))
             return [dict(row) for row in rows]

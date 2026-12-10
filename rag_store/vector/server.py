@@ -18,7 +18,7 @@ from rag_store.sdk.audit import AuditLog
 from rag_store.sdk.auth import (SCOPE_READ, SCOPE_WRITE, ScopeGuardMiddleware,
                               StaticTokenVerifier)
 from rag_store.sdk.middleware import AuditMiddleware
-from rag_store.sdk.settings import McpSettings, load_settings
+from rag_store.sdk.settings import Settings, load_settings
 from rag_store.vector import contracts
 from rag_store.vector.service import VectorStore, VectorStoreError
 
@@ -46,13 +46,13 @@ def _fail(exc: Exception) -> ToolError:
     return ToolError(f"{type(exc).__name__}: {exc}")
 
 
-def build_server(settings: McpSettings | None = None,
+def build_server(settings: Settings | None = None,
                  audit: AuditLog | None = None,
                  token_verifier: TokenVerifier | None = None) -> MCPServer:
     """Construct the vector MCP service.
 
     Auth: in `oauth` mode the gateway passes a verifier backed by its OAuth
-    store; in `dev` mode the service verifies the shared `MCP_DEV_TOKEN` itself.
+    store; in `dev` mode the service verifies the shared `RAG_STORE_DEV_TOKEN` itself.
     Either way the bearer token is checked on the way in, so a tool call always
     has a caller whose scopes `ScopeGuardMiddleware` can enforce.
     """

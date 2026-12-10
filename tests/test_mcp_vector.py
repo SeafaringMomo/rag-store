@@ -18,10 +18,10 @@ from mcp.shared.exceptions import MCPError
 
 from rag_store.sdk import validation
 from rag_store.sdk.audit import AuditLog
-from rag_store.sdk.settings import McpSettings
+from rag_store.sdk.settings import Settings
 
 
-def settings_for(tmp_path: Path, **overrides) -> McpSettings:
+def settings_for(tmp_path: Path, **overrides) -> Settings:
     base = dict(
         gateway_host="127.0.0.1", gateway_port=8765, public_url="", auth_mode="dev",
         dev_token="test-token", dev_scopes="rag:read,rag:write,rag:admin",
@@ -35,7 +35,7 @@ def settings_for(tmp_path: Path, **overrides) -> McpSettings:
         minio_bucket="test-documents", minio_secure=False,
     )
     base.update(overrides)
-    return McpSettings(**base)
+    return Settings(**base)
 
 
 def run(coro):
@@ -267,7 +267,7 @@ def test_vector_backend_down_is_an_audited_tool_error(tmp_path, monkeypatch) -> 
 
     conn = sqlite3.connect(settings.audit_database)
     status = conn.execute(
-        "SELECT status FROM mcp_audit WHERE tool='collections_list'").fetchone()[0]
+        "SELECT status FROM audit_log WHERE tool='collections_list'").fetchone()[0]
     conn.close()
     assert status == "error"
 
@@ -282,7 +282,7 @@ def test_audit_records_every_call(vector_server) -> None:
 
     run(main())
     conn = sqlite3.connect(settings.audit_database)
-    rows = conn.execute("SELECT server, tool, status FROM mcp_audit ORDER BY id").fetchall()
+    rows = conn.execute("SELECT server, tool, status FROM audit_log ORDER BY id").fetchall()
     conn.close()
     assert ("vector", "health", "ok") in rows
     assert ("vector", "collection_describe", "ok") in rows
@@ -303,9 +303,9 @@ def test_metrics_count_denied_and_errors(vector_server, monkeypatch) -> None:
 
     run(main())
     text = metrics.render().decode()
-    assert 'mcp_tool_calls_total{server="vector",status="ok",tool="health"}' in text
-    assert 'mcp_tool_calls_total{server="vector",status="error",tool="chunks_search"}' in text
-    assert "mcp_tool_latency_seconds_count" in text
+    assert 'rag_store_tool_calls_total{server="vector",status="ok",tool="health"}' in text
+    assert 'rag_store_tool_calls_total{server="vector",status="error",tool="chunks_search"}' in text
+    assert "rag_store_tool_latency_seconds_count" in text
 
 
 def test_vector_upsert_accepts_per_chunk_provenance(vector_server) -> None:

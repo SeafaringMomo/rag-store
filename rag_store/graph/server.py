@@ -21,7 +21,7 @@ from rag_store.sdk.audit import AuditLog
 from rag_store.sdk.auth import (SCOPE_READ, SCOPE_WRITE, ScopeGuardMiddleware,
                                 StaticTokenVerifier)
 from rag_store.sdk.middleware import AuditMiddleware
-from rag_store.sdk.settings import McpSettings, load_settings
+from rag_store.sdk.settings import Settings, load_settings
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ def _fail(exc: Exception) -> ToolError:
     return ToolError(f"{type(exc).__name__}: {exc}")
 
 
-def build_server(settings: McpSettings | None = None,
+def build_server(settings: Settings | None = None,
                  audit: AuditLog | None = None,
                  token_verifier: TokenVerifier | None = None) -> MCPServer:
     settings = settings or load_settings()

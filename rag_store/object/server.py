@@ -21,7 +21,7 @@ from rag_store.sdk.audit import AuditLog
 from rag_store.sdk.auth import (SCOPE_READ, SCOPE_WRITE, ScopeGuardMiddleware,
                               StaticTokenVerifier)
 from rag_store.sdk.middleware import AuditMiddleware
-from rag_store.sdk.settings import McpSettings, load_settings
+from rag_store.sdk.settings import Settings, load_settings
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,7 @@ def _fail(exc: Exception) -> ToolError:
     return ToolError(f"{type(exc).__name__}: {exc}")
 
 
-def build_server(settings: McpSettings | None = None,
+def build_server(settings: Settings | None = None,
                  audit: AuditLog | None = None,
                  token_verifier: TokenVerifier | None = None) -> MCPServer:
     """Construct the object MCP service.
@@ -110,7 +110,7 @@ def build_server(settings: McpSettings | None = None,
     def object_get(key: str, bucket: str | None = None) -> contracts.ObjectPayload:
         """Read a small object as base64.
 
-        Above `MCP_MAX_INLINE_KB` the call fails with a hint to use presign_get.
+        Above `RAG_STORE_MAX_INLINE_KB` the call fails with a hint to use presign_get.
         """
         try:
             payload = store.get_object(validation.object_key(key), bucket,

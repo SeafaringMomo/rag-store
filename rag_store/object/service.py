@@ -16,7 +16,7 @@ import urllib3
 from minio import Minio
 from minio.error import S3Error
 
-from rag_store.sdk.settings import McpSettings, StorageEndpoints, load_settings
+from rag_store.sdk.settings import Settings, StorageEndpoints, load_settings
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ def _http_pool(connect: float = 5, read: float = 30, retries: int = 1) -> urllib
 
 
 class ObjectStore:
-    def __init__(self, settings: McpSettings | None = None,
+    def __init__(self, settings: Settings | None = None,
                  endpoints: StorageEndpoints | None = None):
         self.settings = settings or load_settings()
         self.endpoints = endpoints or StorageEndpoints(self.settings)

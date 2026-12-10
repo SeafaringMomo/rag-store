@@ -1,22 +1,22 @@
-"""The gateway's Starlette application: one origin, two MCP mounts, one issuer.
+"""The gateway's Starlette application: one origin, one issuer, three backends.
 
 ```
-/mcp/vector   → vector MCP service (Milvus)
-/mcp/object   → object MCP service (MinIO)
+/v1/...        → REST/JSON surface (primary protocol)
+/mcp/vector    → vector tools (Milvus)      } only when RAG_STORE_MCP_ENABLED
+/mcp/object    → object tools (MinIO)       } is true
+/mcp/graph     → graph tools (Neo4j)        }
 /authorize/consent, /oauth/*, /.well-known/*  → OAuth 2.1 authorization server
 /healthz, /metrics                            → operations
 ```
 
-Every MCP request passes the shared auth middleware, so a token is validated the
-same way whichever service it addresses; routing is path-based and the two
-services share one issuer, which is what lets a single token reach both.
+`/v1` and the MCP mounts share one bearer-token check and one issuer, so a token
+reaches either surface with the same scopes.
 
-Auth modes (`MCP_AUTH_MODE`):
+Auth modes (`RAG_STORE_AUTH_MODE`):
 
-* `dev` — a static token from `MCP_DEV_TOKEN` is accepted. Loopback only.
+* `dev` — a static token from `RAG_STORE_DEV_TOKEN` is accepted.
 * `oauth` — RFC 8414/9728 metadata, authorization-code + PKCE, and the local
-  consent page. Loopback only: the consent password is a form field, and there
-  is no TLS here.
+  consent page (its password is a plain form field, so TLS belongs in front).
 """
 from __future__ import annotations
 
@@ -35,19 +35,19 @@ from rag_store.sdk import metrics
 from rag_store.sdk.auth import ALL_SCOPES
 from mcp.server.auth.provider import ProviderTokenVerifier
 
-from rag_store.sdk.settings import McpSettings, load_settings
+from rag_store.sdk.settings import Settings, load_settings
 
 logger = logging.getLogger(__name__)
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-def oauth_database(settings: McpSettings) -> Path:
+def oauth_database(settings: Settings) -> Path:
     """The gateway keeps its tokens beside the audit trail, not in the ledger."""
     return settings.audit_database.with_name("oauth.sqlite3")
 
 
-def _require_safe_bind(settings: McpSettings) -> None:
+def _require_safe_bind(settings: Settings) -> None:
     """Refuse a bind that would expose credentials without transport security.
 
     Loopback is always fine. A non-loopback bind (a container's `0.0.0.0`) is
@@ -82,7 +82,7 @@ def _require_safe_bind(settings: McpSettings) -> None:
             "a token, so nothing could authenticate.")
 
 
-def _health(settings: McpSettings):
+def _health(settings: Settings):
     async def endpoint(_request):
         return JSONResponse({
             "status": "ok",
@@ -184,7 +184,7 @@ class _MountSlashMiddleware:
         await self.app(scope, receive, send)
 
 
-def build_app(settings: McpSettings | None = None) -> Starlette:
+def build_app(settings: Settings | None = None) -> Starlette:
     """Assemble the gateway. Raises `RuntimeError` on an unsafe bind address."""
     settings = settings or load_settings()
     _require_safe_bind(settings)
@@ -325,8 +325,8 @@ def build_app(settings: McpSettings | None = None) -> Starlette:
     return app
 
 
-def _dev_no_consent(settings: McpSettings):
-    return JSONResponse({"detail": "consent is only used with MCP_AUTH_MODE=oauth",
+def _dev_no_consent(settings: Settings):
+    return JSONResponse({"detail": "consent is only used with RAG_STORE_AUTH_MODE=oauth",
                          "auth_mode": settings.auth_mode}, status_code=404)
 
 

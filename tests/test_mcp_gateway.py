@@ -141,7 +141,7 @@ def test_approve_without_configured_password_refuses(tmp_path) -> None:
         return await provider.authorize(client, auth_params())
 
     request_id = _run(flow()).split("request_id=")[1]
-    with pytest.raises(PermissionError, match="MCP_ADMIN_PASSWORD"):
+    with pytest.raises(PermissionError, match="RAG_STORE_ADMIN_PASSWORD"):
         provider.approve(request_id, "")
 
 

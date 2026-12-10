@@ -52,9 +52,6 @@ packages = ["rag_store", "rag_store.sdk", "rag_store.vector",
             "rag_store.object", "rag_store.graph", "rag_store.gateway",
             "rag_store.rest"]
 
-[tool.setuptools.package-data]
-rag_store = ["INTERFACE.md"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"

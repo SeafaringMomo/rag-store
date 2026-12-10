@@ -1,0 +1,671 @@
+# rag-store API Reference
+
+`rag-store` 是 RAG 应用与存储后端之间的网关。它对外提供两个协议面：
+
+| 协议 | 前缀 | 状态 | 适用 |
+| --- | --- | --- | --- |
+| **REST/JSON** | `/v1` | **主协议**，默认启用 | RAG 应用、后端服务、任何 HTTP 客户端 |
+| MCP（Streamable HTTP） | `/mcp/*` | 兼容适配层，默认关闭 | Claude Desktop、MCP Inspector、官方 SDK |
+
+两个协议面共享同一套后端实现、同一套鉴权、同一套审计，返回相同的数据模型。
+本文档以 REST 为主，MCP 的差异单列在第 6 节。
+
+- 版本：`0.2.0`（响应体 `version` 字段一致）
+- 基址：`RAG_STORE_PUBLIC_URL`；未设置时为
+  `http://<RAG_STORE_GATEWAY_HOST>:<RAG_STORE_GATEWAY_PORT>`
+- 机器可读描述：`GET /v1/openapi.json`（需 `rag:read`）
+- 后端实体：`vector`（Milvus）、`object`（MinIO）、`graph`（Neo4j）
+
+---
+
+## 1. 快速开始
+
+```bash
+BASE=http://127.0.0.1:8765
+TOKEN=$RAG_STORE_DEV_TOKEN
+
+# 连通性
+curl -s -H "Authorization: Bearer $TOKEN" $BASE/v1/health | jq
+
+# 写入两个实体和一条关系
+curl -s -X POST $BASE/v1/graph/nodes -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"nodes":[{"entity_id":"A","entity_type":"org"},
+                {"entity_id":"B","entity_type":"place"}]}'
+curl -s -X POST $BASE/v1/graph/edges -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"edges":[{"source":"A","target":"B","description":"located in","weight":1.0}]}'
+
+# 检索
+curl -s "$BASE/v1/graph/search?q=A" -H "Authorization: Bearer $TOKEN" | jq
+```
+
+---
+
+## 2. 鉴权与权限
+
+### 2.1 Bearer token
+
+除 `GET /healthz` 与 `GET /metrics` 外，**所有接口**（含 `/v1/openapi.json`）都需要：
+
+```
+Authorization: Bearer <access_token>
+```
+
+### 2.2 两种模式（`RAG_STORE_AUTH_MODE`）
+
+| 模式 | 适用 | 如何拿 token |
+| --- | --- | --- |
+| `dev` | 内网联调、测试 | 直接用部署方给的 `RAG_STORE_DEV_TOKEN`，拥有全部 scope |
+| `oauth` | 生产 | OAuth 2.1 授权码 + PKCE，见第 3 节 |
+
+### 2.3 scope
+
+| scope | 能力 |
+| --- | --- |
+| `rag:read` | 检索、列举、读取对象与实体 |
+| `rag:write` | 建集合、写/删片段、写/删对象、写/删实体与关系 |
+| `rag:admin` | 隐含以上全部 |
+
+缺 scope 返回 `403 insufficient_scope`；token 缺失或无效返回 `401`。
+每个路由声明它需要的 scope（见第 5 节各表），由网关在进入 handler 前校验，
+被拒绝的请求不会触碰任何后端。
+
+### 2.4 错误响应
+
+所有错误都是同一个结构：
+
+```json
+{
+  "error": "insufficient_scope",
+  "message": "this credential has rag:read; rag:write is required",
+  "detail": null
+}
+```
+
+`401` 一定带 `WWW-Authenticate`，客户端据此定位授权服务器：
+
+```
+WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://<host>/.well-known/oauth-protected-resource/v1"
+```
+
+| HTTP | `error` | 含义 |
+| --- | --- | --- |
+| `401` | `invalid_token` | 无 token，或 token 无效/过期 |
+| `403` | `insufficient_scope` | token 缺少所需 scope |
+| `404` | `not_found` | 目标实体/对象不存在 |
+| `422` | `invalid_request` | 参数不合法（含向量维度不符、key 非法、长度不符） |
+| `502` | `upstream_error` | 后端不可达或报错 |
+
+每个响应都回带请求侧传入的 `x-request-id`（没有则为空串），可用于对账审计。
+
+---
+
+## 3. OAuth 2.1 接入（`auth_mode=oauth`）
+
+### 3.1 发现（免 token）
+
+```
+GET /.well-known/oauth-authorization-server
+GET /.well-known/oauth-protected-resource/v1
+GET /.well-known/oauth-protected-resource/mcp/vector   # 仅 MCP 开启时
+```
+
+### 3.2 授权码 + PKCE（S256）
+
+```
+GET /authorize?response_type=code&client_id=...&redirect_uri=...
+    &code_challenge=...&code_challenge_method=S256&scope=rag:read+rag:write
+```
+
+浏览器打开后显示本地确认页，运维输入 `RAG_STORE_ADMIN_PASSWORD` 批准，重定向回
+`redirect_uri?code=...&state=...`。
+
+```
+POST /token
+  grant_type=authorization_code
+  code=<code>
+  redirect_uri=<与 authorize 相同>
+  client_id=<id>
+  code_verifier=<verifier>
+```
+
+```json
+{ "access_token": "...", "token_type": "Bearer", "expires_in": 3600,
+  "scope": "rag:read rag:write", "refresh_token": "..." }
+```
+
+- **刷新**：`POST /token` + `grant_type=refresh_token`，旧 refresh token 立即失效（轮换）。
+- **撤销**：`POST /revoke`。
+- **动态注册关闭**：client 由部署方预置，把 `client_id`、`redirect_uri`、允许的 scope 交给运维。
+
+> `code` 是先校验、后消费：PKCE 或 redirect 校验失败时 code 仍可重试，
+> 只有成功换到 token 才作废。
+
+### 3.3 绑定地址与 TLS
+
+网关承载 bearer token 和明文确认表单，因此：
+
+- 默认只允许绑定回环地址。
+- 容器需要绑 `0.0.0.0`，必须同时满足：`RAG_STORE_ALLOW_PUBLIC_BIND=true`、
+  `RAG_STORE_AUTH_MODE=oauth`、`RAG_STORE_ADMIN_PASSWORD` 非空，否则拒绝启动。
+- TLS 由前置反向代理终结，`RAG_STORE_PUBLIC_URL` 填代理地址。
+
+---
+
+## 4. 通用约定
+
+### 4.1 向量编码
+
+向量统一为 **little-endian `float32`，base64**。比十进制 JSON 省约 1/3 体积，
+且维度在服务端校验。
+
+```python
+import base64, numpy as np
+blob = base64.b64encode(np.asarray(vec, dtype="<f4").tobytes()).decode()
+```
+
+### 4.2 分页
+
+图接口用**游标**，不是 `offset`：
+
+- 请求带 `limit`（有上限，见各接口）和可选的 `cursor`。
+- 响应带 `truncated` 与 `next_cursor`；`next_cursor` 非空时原样回传取下一页。
+
+游标是索引友好的边界（`entity_id > $after`），图增长时不会像 `SKIP n` 那样变慢。
+
+### 4.3 命名规则
+
+| 字段 | 规则 | 违反 |
+| --- | --- | --- |
+| `collection` | 字母或下划线开头，仅字母/数字/下划线，≤255 | `422` |
+| `document_id` | 1–128 字符，字母/数字/`-`/`_` | `422` |
+| `key`（对象） | `[A-Za-z0-9][A-Za-z0-9._/-]*`，不含 `.`/`..` 段 | `422` |
+| `entity_id`（图） | 1–255 字符，不含控制字符或反引号；允许 Unicode | `422` |
+
+### 4.4 幂等性
+
+- `POST /v1/vector/collections`、`POST /v1/objects/buckets`：已存在则校验后返回（`200`）。
+- 图节点/关系写入是 `MERGE`：重复提交同一 `entity_id` / `(source, target)` 只更新属性。
+- 其余写操作按请求语义执行，不隐式去重。
+
+---
+
+## 5. REST 接口（`/v1`）
+
+所有请求/响应为 `application/json`，对象二进制内容以 base64 内联或走预签名。
+
+### 5.1 健康检查
+
+```
+GET /v1/health          # rag:read
+```
+
+```json
+{
+  "status": "connected",
+  "gateway": "rag-store",
+  "version": "0.2.0",
+  "auth_mode": "oauth",
+  "rest_base": "https://store.example.com/v1",
+  "vector": { "status": "connected", "uri": "http://milvus:19530",
+              "database": "default", "collections": ["docs"], "error": null },
+  "object": { "status": "connected", "endpoint": "minio:9000",
+              "bucket": "documents", "buckets": ["documents"], "error": null },
+  "graph":  { "status": "connected", "uri": "bolt://neo4j:7687",
+              "database": "neo4j", "workspace": "base",
+              "node_count": 120, "edge_count": 340, "error": null }
+}
+```
+
+整体 `status` 只有在三个后端都连通时才是 `connected`。单个后端不可达仍返回
+`200`，在对应字段给出 `error`，运维据此定位是哪一个。
+
+另有 `GET /healthz`（免鉴权，仅网关自身存活与配置）和 `GET /metrics`（Prometheus）。
+
+### 5.2 向量：集合
+
+| 方法 | 路径 | scope |
+| --- | --- | --- |
+| `GET` | `/v1/vector/collections` | `rag:read` |
+| `POST` | `/v1/vector/collections` | `rag:write` |
+| `GET` | `/v1/vector/collections/{collection}` | `rag:read` |
+
+列举：
+
+```json
+{ "names": ["docs"], "database": "default" }
+```
+
+创建 / 校验（幂等）——新建返回 `201`，已存在返回 `200`；维度不一致返回 `422`，
+**不会**改写已有集合：
+
+```json
+POST /v1/vector/collections
+{ "collection": "docs", "dimension": 1024 }
+```
+
+```json
+{ "collection": "docs", "created": true, "index_created": true,
+  "loaded": true, "dimension": 1024 }
+```
+
+描述：
+
+```json
+{ "name": "docs", "dimension": 1024, "row_count": 128, "loaded": true,
+  "fields": ["id", "doc_id", "doc_name", "chunk_index", "content", "vector",
+             "title", "url", "page", "metadata"] }
+```
+
+### 5.3 向量：写入片段
+
+```
+PUT /v1/vector/collections/{collection}/documents/{document_id}/chunks   # rag:write
+```
+
+```json
+{
+  "collection": "docs",
+  "chunks": ["第一段……", "第二段……"],
+  "vectors": ["<base64 float32>", "<base64 float32>"],
+  "title": "年度报告",
+  "url": "minio://documents/reports/2025.pdf",
+  "doc_name": "2025.pdf",
+  "embedding_model": "bge-m3",
+  "pages": [0, 1],
+  "sections": ["概览", "3.2 吞吐量"],
+  "replace": false
+}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `collection` | 是 | 必须与路径一致，否则 `422` |
+| `chunks` | 是 | 片段文本，≥1 条 |
+| `vectors` | 是 | 与 `chunks` **等长** |
+| `pages` / `sections` | 否 | 逐段溯源，与 `chunks` 等长；长度不符 `422` |
+| `page` / `section` | 否 | 文档级兜底，仅在没给逐段值时使用 |
+| `title` / `url` / `doc_name` | 否 | 文档级元数据 |
+| `replace` | 否 | `true` 时删掉同一文档多出的旧片段 |
+
+```json
+{ "collection": "docs", "document_id": "d1", "written": 2,
+  "replace": false, "dimension": 1024 }
+```
+
+写入使用 `Strong` 一致性，写完立刻可被另一个请求检索到。`replace=true` 先 upsert、
+再删除多余的高位 `chunk_index`。
+
+### 5.4 向量：检索
+
+```
+POST /v1/vector/chunks/search      # rag:read
+```
+
+```json
+{ "collection": "docs", "query_vector": "<base64 float32>",
+  "top_k": 5, "filter": "doc_id == \"d1\"" }
+```
+
+```json
+{
+  "chunks": [{
+    "chunk_id": "d1-0", "document_id": "d1",
+    "content": "第一段……", "title": "年度报告",
+    "url": "minio://documents/reports/2025.pdf",
+    "page": 0, "chunk_index": 0, "score": 0.91,
+    "metadata": { "doc_name": "2025.pdf", "section": "概览",
+                  "chunk_index": 0, "embedding_model": "bge-m3",
+                  "collection": "docs", "extra": {} }
+  }],
+  "total": 1,
+  "query": { "collection": "docs", "top_k": 5, "filter": null }
+}
+```
+
+- `top_k`：1–50，默认 5；`score` 为余弦相似度。
+- `page` / `section` 解析不到时为 `null`，不报错。
+- `filter` 是 Milvus 布尔表达式，**只用于过滤，不承担鉴权**。
+
+### 5.5 向量：读回、删除与补写溯源
+
+| 方法 | 路径 | scope |
+| --- | --- | --- |
+| `GET` | `/v1/vector/collections/{collection}/documents/{document_id}/chunks` | `rag:read` |
+| `DELETE` | `/v1/vector/collections/{collection}/documents/{document_id}` | `rag:write` |
+| `POST` | `/v1/vector/collections/{collection}/chunks/backfill` | `rag:write` |
+
+读回：
+
+```json
+{ "collection": "docs", "document_id": "d1", "count": 2,
+  "chunks": [ { "chunk_id": "d1-0", "chunk_index": 0, "page": 0,
+                "metadata": { "section": "概览", "...": "..." }, "...": "..." } ] }
+```
+
+删除：
+
+```json
+{ "collection": "docs", "document_id": "d1", "deleted": true }
+```
+
+补写溯源（不重新向量化）：
+
+```json
+POST /v1/vector/collections/docs/chunks/backfill
+{ "document_id": "d1",
+  "items": [ { "chunk_id": "d1-0", "page": 3, "section": "概览" } ] }
+```
+
+```json
+{ "collection": "docs", "requested": 1, "updated": 1 }
+```
+
+### 5.6 对象存储
+
+| 方法 | 路径 | scope | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/v1/objects?prefix=&bucket=&limit=` | `rag:read` | 递归列举（≤1000） |
+| `DELETE` | `/v1/objects?prefix=&bucket=&limit=` | `rag:write` | 按前缀批量删除（≤5000） |
+| `POST` | `/v1/objects/buckets` | `rag:write` | 确保 bucket 存在（幂等） |
+| `PUT` | `/v1/objects/{key}` | `rag:write` | base64 请求体写入 |
+| `GET` | `/v1/objects/{key}?bucket=` | `rag:read` | base64 响应体读取 |
+| `HEAD` | `/v1/objects/{key}?bucket=` | `rag:read` | 大小 / ETag / 类型（无响应体） |
+| `DELETE` | `/v1/objects/{key}?bucket=` | `rag:write` | 删除单个对象 |
+| `POST` | `/v1/objects/{key}/presign` | `rag:write` | 签发临时 GET/PUT URL |
+
+`key` 可含 `/`。写入：
+
+```json
+PUT /v1/objects/documents/d1/a.md
+{ "data": "<base64>", "content_type": "text/markdown" }
+```
+
+```json
+{ "bucket": "documents", "key": "documents/d1/a.md", "size": 2048, "etag": "..." }
+```
+
+读取：
+
+```json
+{ "bucket": "documents", "key": "documents/d1/a.md", "size": 2048,
+  "content_type": "text/markdown", "encoding": "base64",
+  "data": "<base64>", "truncated": false }
+```
+
+**内联上限**：`GET` 只返回不超过 `RAG_STORE_MAX_INLINE_KB`（默认 1024）的对象；
+超过时返回 `422`，改用 `/presign` 拿临时 URL 直连 MinIO，字节不经过网关。
+
+签发临时 URL：
+
+```json
+POST /v1/objects/documents/d1/a.pdf/presign
+{ "method": "GET", "expires_in": 900 }
+```
+
+```json
+{ "bucket": "documents", "key": "documents/d1/a.pdf",
+  "url": "http://minio:9000/...", "method": "GET", "expires_in": 900 }
+```
+
+`expires_in` 范围 60–604800 秒，缺省用 `RAG_STORE_PRESIGN_TTL`。
+
+确保 bucket：
+
+```json
+POST /v1/objects/buckets
+{ "bucket": "documents" }
+```
+
+```json
+{ "bucket": "documents", "created": false }
+```
+
+按前缀删除（转换产物清理）：
+
+```
+DELETE /v1/objects?prefix=conversions/d1/&limit=1000
+```
+
+```json
+{ "bucket": "documents", "removed": 3, "keys": ["conversions/d1/a.md", "..."] }
+```
+
+### 5.7 知识图谱（Neo4j）
+
+图模型沿用 LightRAG 的 schema，网关不引入第二套：节点以 `entity_id` 为唯一键、
+带 workspace 标签；关系类型固定为 `:DIRECTED`，属性为 `description` /
+`keywords` / `weight` / `source_id`。节点和边上的其它属性原样保留在 `extra`，
+读写不丢字段。
+
+| 方法 | 路径 | scope | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/v1/graph/health` | `rag:read` | 连通性与本 workspace 计数 |
+| `GET` | `/v1/graph/nodes?entity_type=&cursor=&limit=` | `rag:read` | 按 `entity_id` 排序分页 |
+| `POST` | `/v1/graph/nodes` | `rag:write` | 批量 merge 节点 |
+| `GET` | `/v1/graph/nodes/{entity_id}` | `rag:read` | 单个实体；不存在 `404` |
+| `DELETE` | `/v1/graph/nodes/{entity_id}` | `rag:write` | 删除实体及其所有边 |
+| `GET` | `/v1/graph/nodes/{entity_id}/neighbors` | `rag:read` | 邻接关系及方向 |
+| `GET` | `/v1/graph/nodes/{entity_id}/subgraph` | `rag:read` | N 跳子图 |
+| `GET` | `/v1/graph/edges?cursor=&limit=` | `rag:read` | 关系分页 |
+| `POST` | `/v1/graph/edges` | `rag:write` | 批量 merge 关系 |
+| `GET` | `/v1/graph/search?q=&limit=` | `rag:read` | `entity_id` / `description` 子串匹配 |
+
+写入节点（幂等 merge）：
+
+```json
+POST /v1/graph/nodes
+{ "nodes": [
+  { "entity_id": "阿里巴巴", "entity_type": "organization",
+    "description": "中国电商与云计算公司", "source_id": "d1-0",
+    "extra": { "confidence": 0.9 } }
+] }
+```
+
+```json
+{ "workspace": "base", "nodes_written": 1, "edges_written": 0 }
+```
+
+写入关系（两端必须已存在；不存在的一端不会凭空创建）：
+
+```json
+POST /v1/graph/edges
+{ "edges": [ { "source": "阿里巴巴", "target": "杭州",
+               "description": "总部位于", "keywords": "总部,所在地",
+               "weight": 1.0, "source_id": "d1-0" } ] }
+```
+
+读取单个实体：
+
+```json
+{ "entity_id": "阿里巴巴", "labels": ["base"],
+  "entity_type": "organization", "description": "中国电商与云计算公司",
+  "source_id": "d1-0", "file_path": "", "extra": { "confidence": 0.9 } }
+```
+
+邻接（方向由边计算，或为 `out` / `in` / `both`）：
+
+```json
+{ "workspace": "base", "entity_id": "阿里巴巴", "count": 1, "truncated": false,
+  "neighbors": [ { "neighbor": "杭州", "direction": "out",
+                   "edge": { "source": "阿里巴巴", "target": "杭州",
+                             "description": "总部位于", "weight": 1.0,
+                             "keywords": "总部,所在地", "source_id": "d1-0",
+                             "extra": {} } } ] }
+```
+
+子图：
+
+```json
+{ "workspace": "base", "entity_id": "阿里巴巴", "depth": 1,
+  "nodes": [ { "entity_id": "阿里巴巴", "...": "..." },
+             { "entity_id": "杭州", "...": "..." } ],
+  "edges": [ { "source": "阿里巴巴", "target": "杭州", "...": "..." } ],
+  "truncated": false }
+```
+
+- `depth`：1–3，默认 1（变长 Cypher 的展开量随深度快速增长）。
+- `limit`：列举默认 100、上限 1000；`subgraph` 默认 200、上限 1000。
+- 分页用游标：`next_cursor` 非空时原样回传。
+- **workspace 隔离**：`NEO4J_WORKSPACE` 或 `KB_NEO4J_WORKSPACE` 决定节点标签，
+  留空即 LightRAG 的默认 `base`。**必须与查询端一致**，否则网关读写的是一张
+  应用永远看不到的图。
+
+---
+
+## 6. MCP 接口（兼容适配层）
+
+```
+POST /mcp/vector        # 9 个工具
+POST /mcp/object        # 10 个工具
+POST /mcp/graph         # 11 个工具
+```
+
+**默认不启用**。设置 `RAG_STORE_MCP_ENABLED=true` 后才挂载；关闭时这些路径
+返回 `404`，进程里也没有 Streamable HTTP 会话管理器。它的用途是让 MCP 原生
+客户端能连，不是给 RAG 应用做服务间调用。
+
+传输：Streamable HTTP（MCP 2.3）。路径有无结尾 `/` 都可以（网关内部改写，不返回
+307，因为 MCP 客户端不跟随重定向）。
+
+### 6.1 工具清单
+
+**vector**
+
+| 工具 | scope | 必填 | 可选 |
+| --- | --- | --- | --- |
+| `health` | read | — | — |
+| `collections_list` | read | — | — |
+| `collection_describe` | read | `collection` | — |
+| `chunks_search` | read | `collection`, `query_vector` | `top_k`, `encoding`, `filter` |
+| `chunks_list` | read | `collection`, `document_id` | — |
+| `collection_ensure` | write | `collection`, `dimension` | — |
+| `chunks_upsert` | write | `collection`, `document_id`, `chunks`, `vectors` | `title`, `url`, `page`, `doc_name`, `embedding_model`, `section`, `pages`, `sections`, `encoding`, `replace` |
+| `chunks_delete` | write | `collection`, `document_id` | — |
+| `chunks_backfill_meta` | write | `collection`, `document_id`, `items` | — |
+
+**object**
+
+| 工具 | scope | 必填 | 可选 |
+| --- | --- | --- | --- |
+| `health` | read | — | — |
+| `object_stat` | read | `key` | `bucket` |
+| `object_get` | read | `key` | `bucket` |
+| `object_list` | read | — | `prefix`, `bucket`, `limit` |
+| `presign_get` | read | `key` | `bucket`, `expires_in` |
+| `bucket_ensure` | write | — | `bucket` |
+| `object_put` | write | `key`, `data` | `content_type`, `bucket`, `encoding` |
+| `object_remove` | write | `key` | `bucket` |
+| `object_remove_prefix` | write | `prefix` | `bucket`, `limit` |
+| `presign_put` | write | `key` | `bucket`, `expires_in` |
+
+**graph**
+
+| 工具 | scope | 必填 | 可选 |
+| --- | --- | --- | --- |
+| `health` | read | — | — |
+| `graph_node_get` | read | `entity_id` | — |
+| `graph_nodes_list` | read | — | `entity_type`, `limit`, `cursor` |
+| `graph_edges_list` | read | — | `limit`, `cursor` |
+| `graph_neighbors` | read | `entity_id` | `limit` |
+| `graph_subgraph` | read | `entity_id` | `depth`, `limit` |
+| `graph_search` | read | `query` | `limit` |
+| `graph_nodes_upsert` | write | `nodes` | — |
+| `graph_edges_upsert` | write | `edges` | — |
+| `graph_node_delete` | write | `entity_id` | — |
+| `graph_edge_delete` | write | `source`, `target` | — |
+
+参数 JSON Schema 由 `tools/list` 返回；模型与 `/v1/openapi.json` 是同一批
+pydantic 定义。
+
+### 6.2 对应关系
+
+每个 REST 路由都有对应的 MCP 工具（启用时），并调用同一个 store 方法：
+
+| REST | MCP 工具 |
+| --- | --- |
+| `GET /v1/health` | 三个服务的 `health` 合并 |
+| `GET /v1/vector/collections` | `collections_list` |
+| `POST /v1/vector/collections` | `collection_ensure` |
+| `GET /v1/vector/collections/{c}` | `collection_describe` |
+| `POST /v1/vector/chunks/search` | `chunks_search` |
+| `GET .../documents/{d}/chunks` | `chunks_list` |
+| `PUT .../documents/{d}/chunks` | `chunks_upsert` |
+| `DELETE .../documents/{d}` | `chunks_delete` |
+| `POST .../collections/{c}/chunks/backfill` | `chunks_backfill_meta` |
+| `GET /v1/objects` | `object_list` |
+| `DELETE /v1/objects?prefix=` | `object_remove_prefix` |
+| `POST /v1/objects/buckets` | `bucket_ensure` |
+| `PUT /v1/objects/{key}` | `object_put` |
+| `GET /v1/objects/{key}` | `object_get` |
+| `HEAD /v1/objects/{key}` | `object_stat` |
+| `DELETE /v1/objects/{key}` | `object_remove` |
+| `POST /v1/objects/{key}/presign` | `presign_get` / `presign_put` |
+| `GET /v1/graph/health` | `health`（graph 服务） |
+| `GET /v1/graph/nodes` | `graph_nodes_list` |
+| `POST /v1/graph/nodes` | `graph_nodes_upsert` |
+| `GET /v1/graph/nodes/{id}` | `graph_node_get` |
+| `DELETE /v1/graph/nodes/{id}` | `graph_node_delete` |
+| `GET /v1/graph/nodes/{id}/neighbors` | `graph_neighbors` |
+| `GET /v1/graph/nodes/{id}/subgraph` | `graph_subgraph` |
+| `GET /v1/graph/edges` | `graph_edges_list` |
+| `POST /v1/graph/edges` | `graph_edges_upsert` |
+| `GET /v1/graph/search` | `graph_search` |
+| （无 REST 路由） | `graph_edge_delete` |
+
+REST 是完整的，MCP 是它的适配层。`tests/test_mcp_rest.py::
+test_interface_document_lists_every_route` 保证新增路由必须同步写进本文档。
+
+### 6.3 MCP 错误语义
+
+预期内的失败（参数不合法、集合不存在、上游不可用）以 `isError: true` 的**结果**
+返回，不是协议异常：
+
+```json
+{ "content": [ { "type": "text", "text": "collection does not exist" } ],
+  "isError": true }
+```
+
+鉴权失败是协议错误，code `-32001`：
+
+```json
+{ "jsonrpc": "2.0", "id": 1,
+  "error": { "code": -32001, "message": "Tool 'chunks_search' requires scope 'rag:read'; this credential has no scopes" } }
+```
+
+传输层缺 token 则是 HTTP `401`，请求到不了工具。
+
+---
+
+## 7. 配置参考
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `RAG_STORE_GATEWAY_HOST` | `127.0.0.1` | 监听地址；非回环需 `ALLOW_PUBLIC_BIND` |
+| `RAG_STORE_GATEWAY_PORT` | `8765` | 监听端口 |
+| `RAG_STORE_PUBLIC_URL` | 空 | 对外基址，OAuth issuer 与 `rest_base` 都用它 |
+| `RAG_STORE_AUTH_MODE` | `dev` | `dev` 或 `oauth` |
+| `RAG_STORE_DEV_TOKEN` | `dev-token` | dev 模式静态 token |
+| `RAG_STORE_DEV_SCOPES` | `rag:read,rag:write,rag:admin` | dev token 的 scope |
+| `RAG_STORE_ADMIN_PASSWORD` | 空 | oauth 确认页密码；空则禁止签发 token |
+| `RAG_STORE_ALLOW_PUBLIC_BIND` | `false` | 允许非回环绑定；要求 oauth + 密码 |
+| `RAG_STORE_REST_ENABLED` | `true` | 是否暴露 `/v1` |
+| `RAG_STORE_MCP_ENABLED` | `false` | 是否挂载 `/mcp/*` |
+| `RAG_STORE_MAX_INLINE_KB` | `1024` | 对象内联上限 |
+| `RAG_STORE_MAX_BODY_MB` | `8` | 请求体上限 |
+| `RAG_STORE_PRESIGN_TTL` | `900` | 预签名默认有效期（秒） |
+| `RAG_STORE_TOKEN_TTL` | `3600` | access token 有效期 |
+| `RAG_STORE_REFRESH_TTL` | `2592000` | refresh token 有效期 |
+| `RAG_STORE_SERVICE_VERSION` | `0.2.0` | 对外报告的版本 |
+| `RAG_STORE_HOME` | 项目根 | `.env` 与相对路径的根；容器里为 `/data` |
+| `RAG_STORE_AUDIT_DATABASE` | `data/audit.sqlite3` | 审计库；OAuth 库放在同目录 |
+| `MILVUS_URI` / `MILVUS_TOKEN` / `MILVUS_DATABASE` | — | Milvus。库名会归一化：非字母数字转 `_` |
+| `MILVUS_COLLECTION` | `tmp_documents` | 调用方未指定集合时的默认值 |
+| `MINIO_ENDPOINT` / `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` / `MINIO_BUCKET` | — | MinIO |
+| `MINIO_SECURE` | `false` | MinIO 是否走 TLS |
+| `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` / `NEO4J_DATABASE` | — | Neo4j |
+| `NEO4J_WORKSPACE` / `KB_NEO4J_WORKSPACE` | `base` | 节点标签，必须与查询端一致 |
+| `NEO4J_BATCH_SIZE` | `1000` | 图批量写的事务大小 |
+
+旧名 `MCP_*` 已不再读取；仍在使用它的部署会拿到上述默认值。

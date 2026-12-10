@@ -16,6 +16,7 @@ rag_store/                 该仓库根目录
     graph/                Neo4j 后端（实体、:DIRECTED 关系、遍历）
     rest/                 /v1 REST 表面（主协议）
     gateway/              组装、OAuth 2.1、health、可选 MCP 挂载
+  docs/API.md             对外接口契约（REST 为主，MCP 差异单列）
   tests/                  进程内契约测试（不需要 Milvus / MinIO / Neo4j）
   Dockerfile              两阶段构建，非 root，/data 卷
   pyproject.toml
@@ -64,7 +65,7 @@ cp .env.example .env             # 填写 Milvus / MinIO / Neo4j 地址与凭据
 | `RAG_STORE_MAX_INLINE_KB` | 对象内联上限，超过则走预签名 |
 | `RAG_STORE_AUDIT_DATABASE` | 审计与 OAuth token 库路径（默认 `data/audit.sqlite3`） |
 
-旧的 `MCP_*` 变量名仍可读取（一个版本内兼容），新部署请用 `RAG_STORE_*`。
+旧名 `MCP_*` 已不再读取；仍在使用它的部署会拿到上面的默认值，请一并改过来。
 
 ## 运行
 
@@ -124,7 +125,7 @@ POST   /v1/graph/edges
 GET    /v1/graph/search
 ```
 
-完整请求/响应说明见 [`rag_store/INTERFACE.md`](rag_store/INTERFACE.md)。
+完整接口说明见 [`docs/API.md`](docs/API.md)。
 
 ### 对外开放
 

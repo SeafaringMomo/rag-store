@@ -14,10 +14,10 @@ import pytest
 from starlette.testclient import TestClient
 
 from rag_store.gateway import main as gateway_main
-from rag_store.sdk.settings import McpSettings
+from rag_store.sdk.settings import Settings
 
 
-def settings_for(tmp_path: Path, **overrides) -> McpSettings:
+def settings_for(tmp_path: Path, **overrides) -> Settings:
     base = dict(
         gateway_host="127.0.0.1", gateway_port=8765, public_url="",
         auth_mode="dev", dev_token="test-token",
@@ -34,7 +34,7 @@ def settings_for(tmp_path: Path, **overrides) -> McpSettings:
         neo4j_uri="bolt://127.0.0.1:7687", neo4j_user="neo4j",
         neo4j_password="pw", neo4j_database="neo4j", neo4j_workspace="")
     base.update(overrides)
-    return McpSettings(**base)
+    return Settings(**base)
 
 
 class FakeVectorStore:
@@ -433,15 +433,15 @@ def test_oauth_mode_rejects_requests_without_a_token(monkeypatch, tmp_path) -> N
     assert captured["verifier"] is not None, "oauth mode must verify bearer tokens"
 
 
-def test_interface_document_lists_every_route() -> None:
-    """INTERFACE.md is the contract an outside team codes against.
+def test_api_document_lists_every_route() -> None:
+    """docs/API.md is the contract an outside team codes against.
 
     A route added to the code but missing from the doc (or the reverse) is the
     failure this guards: the document names routes as `/v1/...` literals.
     """
     from rag_store.rest import routes
 
-    documented = (Path(__file__).resolve().parents[1] / "rag_store" / "INTERFACE.md").read_text()
+    documented = (Path(__file__).resolve().parents[1] / "docs" / "API.md").read_text()
     import re
 
     declared = set()
@@ -455,7 +455,7 @@ def test_interface_document_lists_every_route() -> None:
         declared.add("/v1" + normalised)
 
     missing = sorted(path for path in declared if path not in documented)
-    assert not missing, f"routes missing from INTERFACE.md: {missing}"
+    assert not missing, f"routes missing from docs/API.md: {missing}"
 
 
 # ----------------------------------------------------------------- graph

@@ -69,7 +69,7 @@ def caller_from_token(token: AccessToken | None) -> Caller:
 class StaticTokenVerifier(TokenVerifier):
     """Development verifier: one shared token, all scopes.
 
-    Exists so the gateway and the MCP services can run with `MCP_AUTH_MODE=dev`
+    Exists so the gateway and the MCP services can run with `RAG_STORE_AUTH_MODE=dev`
     and no OAuth round trip (tests, MCP Inspector, local debugging). It compares
     with `hmac.compare_digest` because a plain `==` leaks timing.
     """
