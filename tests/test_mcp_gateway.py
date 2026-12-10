@@ -8,9 +8,9 @@ import time
 
 import pytest
 
-from rag_mcp.gateway.oauth_provider import SimpleOAuthProvider
-from rag_mcp.gateway.store import OAuthStore, token_hash
-from rag_mcp.sdk.auth import SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE
+from rag_store.gateway.oauth_provider import SimpleOAuthProvider
+from rag_store.gateway.store import OAuthStore, token_hash
+from rag_store.sdk.auth import SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE
 from mcp.server.auth.provider import AuthorizationCode, AuthorizationParams
 from mcp.shared.auth import OAuthClientInformationFull
 

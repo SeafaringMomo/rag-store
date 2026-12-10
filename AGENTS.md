@@ -2,27 +2,29 @@
 
 ## Project Overview
 
-`rag_mcp` is the storage layer for a RAG application: it exposes **Milvus**
-(chunk vectors) and **MinIO** (originals and artifacts) as MCP tools, plus a
-`/v1` REST/JSON surface for callers that do not speak MCP. One process runs both
-services, the gateway that fronts them, and the OAuth 2.1 authorization server.
+`rag_store` is the storage gateway between a RAG application and three backends:
+**Milvus** (chunk vectors), **MinIO** (originals and artifacts) and **Neo4j**
+(knowledge graph). The primary protocol is **REST/JSON** at `/v1`; the `/mcp/*`
+mounts are a compatibility adapter for MCP-native clients and are off by default.
 
-It is deployed as its own service and is imported by nothing: a RAG application
-reaches it over HTTP through the gateway, using only a token and a base URL.
-This repository therefore has no dependency on any application package.
+It is deployed as its own service (a container, not a Python wheel) and is
+imported by nothing: a RAG application reaches it over HTTP through the gateway,
+using only a token and a base URL. This repository therefore has no dependency on
+any application package.
 
 ## Layout
 
 ```
-rag_mcp/               Python package (import root)
+rag_store/               Python package (import root)
   sdk/                 auth middleware, audit, schema validation, metrics, settings
-  vector/              Milvus service (read/write chunk vectors)
-  object/              MinIO service (objects, presigned transfers)
-  gateway/             MCP router + OAuth 2.1 authorization server, consent page
-  rest/                /v1 REST/JSON surface
+  vector/              Milvus backend (read/write chunk vectors)
+  object/              MinIO backend (objects, presigned transfers)
+  graph/               Neo4j backend (entities, :DIRECTED edges, traversal)
+  rest/                /v1 REST/JSON surface — the primary protocol
+  gateway/             assembly, OAuth 2.1, health, optional MCP mounts
   INTERFACE.md         the contract an outside team codes against
-tests/                 in-process contract tests (no Milvus / MinIO needed)
-scripts/               wheel build
+tests/                 in-process contract tests (no backends needed)
+Dockerfile             two-stage build, non-root, /data volume (the release artifact)
 pyproject.toml
 .env.example           template; `.env` is git-ignored
 ```
@@ -35,10 +37,10 @@ The repository has its own virtualenv in `.venv` (create with `uv venv --python
 `.venv/bin/python`.
 
 ```bash
-.venv/bin/python -m pytest tests -q              # full suite (~13 s)
+.venv/bin/python -m pytest tests -q              # full suite (~18 s)
 .venv/bin/python -m pytest tests/test_x.py       # one file
-.venv/bin/python -m rag_mcp.gateway.main         # the gateway (or `mcp-gateway`)
-scripts/build_rag_mcp_wheel.sh                   # dist/rag_mcp-0.1.0-py3-none-any.whl
+.venv/bin/python -m rag_store.gateway.main       # the gateway (or `rag-store`)
+docker build -t rag-store .                      # the deployable artifact
 ```
 
 Any Python 3.12 interpreter works from the repository root without installing,
@@ -46,56 +48,76 @@ because the package sits beside `pyproject.toml`.
 
 ## Architecture notes
 
-**One process, two mounts, one issuer.** `/mcp/vector` and `/mcp/object` are
-separate Starlette apps behind a single origin; a single bearer token reaches
-both. The `/v1` REST routes live on the gateway app itself and authenticate with
-the same middleware, so `/v1` is never more open than the MCP mounts.
+**REST is primary; MCP is an adapter.** Every `/v1` handler and every MCP tool
+calls the same store method (`VectorStore` / `ObjectStore` / `GraphStore`), never
+each other, so the two surfaces cannot drift. `RAG_STORE_MCP_ENABLED` defaults to
+false: the MCP mounts each start a Streamable HTTP session manager, which is
+state a horizontally-replicated gateway does not want.
 
-**The gateway must bind loopback.** It serves bearer tokens and an unencrypted
-consent form, so `build_app` refuses a non-loopback `MCP_GATEWAY_HOST` (raises
-`RuntimeError`). Remote access means a TLS-terminating reverse proxy in front,
-with `MCP_PUBLIC_URL` set to the proxy's address. Do not weaken this guard to
-"make it work on the LAN".
+**One origin, one issuer.** All mounts and `/v1` sit behind a single bearer-token
+check, so `/v1` is never more open than the MCP mounts.
+
+**A non-loopback bind is opt-in and gated.** Loopback is always allowed. A public
+bind needs `RAG_STORE_ALLOW_PUBLIC_BIND=true` *and* `auth_mode=oauth` *and* a
+non-empty admin password; otherwise `build_app` raises `RuntimeError`. This is
+the container path (`0.0.0.0`) and it assumes a TLS-terminating reverse proxy.
+Do not weaken it to "make it work on the LAN".
 
 **OAuth codes and pending requests are peek-then-consume.** `peek_pending` and
 `peek_code` must not consume: the consent page re-renders on reload and PKCE is
 verified before the code is spent, so only a successful exchange calls
 `delete_code`.
 
-**Presigning keeps large bytes off JSON-RPC.** Objects up to `MCP_MAX_INLINE_KB`
-travel inline as base64; anything larger switches to presigned PUT/GET, so a
-2 MB file never crosses the tool call body.
+**Presigning keeps large bytes off the gateway.** Objects up to
+`RAG_STORE_MAX_INLINE_KB` travel inline as base64; anything larger switches to a
+presigned PUT/GET URL (`/v1/objects/{key}/presign`), so a 2 MB file never crosses
+the request body.
 
-**Settings are read once, at import.** `rag_mcp.sdk.settings` loads `.env` at
+**The graph schema is LightRAG's.** Nodes are keyed by `entity_id` under the
+workspace label (empty config means `base`), edges are `:DIRECTED` with
+`description` / `keywords` / `weight` / `source_id`. Unknown properties are
+carried through `extra` so a gateway write never drops a field the application
+set. Cypher labels cannot be parameters, so the workspace label is
+backtick-escaped by `_escape_label` and every value is bound.
+
+**Settings are environment-only.** The SQLite endpoint-override lookup was
+removed: a container must not depend on another application's database. The old
+`MCP_*` names are read as a fallback for one release.
+
+**Settings are read once, at import.** `rag_store.sdk.settings` loads `.env` at
 module import and `McpSettings` is a frozen dataclass, so tests monkeypatch a
 whole settings object rather than individual attributes.
 
-**The audit trail lives in SQLite, never the text.** Every `tools/call` is
-written to `MCP_AUDIT_DATABASE` with its tool name and outcome, never the object
-body or chunk text.
+**The audit trail lives in SQLite, never the text.** Every REST request and
+`tools/call` is written to `RAG_STORE_AUDIT_DATABASE` with its route/tool name
+and outcome, never the object body or chunk text. In a container this file and
+the OAuth store live on the `/data` volume — losing them loses every token.
 
 ## Configuration
 
-`.env` (git-ignored) is the source of truth; `.env.example` is the template and
-must be updated whenever a knob is added. Groups: Milvus, MinIO, gateway
-(`MCP_GATEWAY_HOST`/`PORT`, `MCP_PUBLIC_URL`, `MCP_AUTH_MODE`, `MCP_DEV_TOKEN`,
-`MCP_ADMIN_PASSWORD`, TTLs and size limits), and data paths
-(`USAGE_DATABASE`, `MCP_AUDIT_DATABASE`).
+`.env` (git-ignored) is the source of truth in a checkout; `.env.example` is the
+template and must be updated whenever a knob is added. Groups: Milvus, MinIO,
+Neo4j (`NEO4J_URI`/`USER`/`PASSWORD`/`DATABASE`, `KB_NEO4J_WORKSPACE`,
+`NEO4J_BATCH_SIZE`), gateway (`RAG_STORE_*`: host/port, public URL, auth mode,
+dev token, admin password, protocol toggles, TTLs and size limits), and data
+paths (`RAG_STORE_AUDIT_DATABASE`, `RAG_STORE_HOME`).
 
-`MCP_GATEWAY_HOST` must be loopback. `MCP_AUTH_MODE=dev` accepts
-`MCP_DEV_TOKEN`; `oauth` runs authorization-code + PKCE gated by
-`MCP_ADMIN_PASSWORD`, and an empty password refuses to issue tokens.
+A container gets every knob from its environment; nothing reads `.env` inside
+the image. `RAG_STORE_GATEWAY_HOST` must be loopback unless
+`RAG_STORE_ALLOW_PUBLIC_BIND=true`. `RAG_STORE_AUTH_MODE=dev` accepts
+`RAG_STORE_DEV_TOKEN`; `oauth` runs authorization-code + PKCE gated by
+`RAG_STORE_ADMIN_PASSWORD`, and an empty password refuses to issue tokens.
 
 A RAG application that uses this service mirrors a few keys in its own `.env`
 (`MCP_AUTH_MODE`, `MCP_DEV_TOKEN`, the host/port, `MCP_MAX_INLINE_KB`); those
-must stay in sync with this file.
+must stay in sync with this file. The application side has not been renamed yet.
 
 ## Code style
 
 - Python 3.12, type annotations, dataclasses for state.
 - English for code comments, log messages and commit messages. User-facing
   documentation may be Chinese; `README.md` and `INTERFACE.md` are maintained.
-- Package-absolute imports (`from rag_mcp.sdk import auth`); never import an
+- Package-absolute imports (`from rag_store.sdk import auth`); never import an
   application package such as `simplerag`.
 - Use `logging`, not `print`.
 
@@ -103,8 +125,8 @@ must stay in sync with this file.
 
 - Tests live under `tests/`, mirroring the module under test. Add a regression
   pin for every bug fix.
-- Contract tests with fakes: the Milvus / MinIO services are stubbed, so the
-  suite needs no live storage.
+- Contract tests with fakes: the Milvus / MinIO services and the Neo4j driver are
+  stubbed, so the suite needs no live storage.
 - `test_interface_document_lists_every_route` keeps `INTERFACE.md` and the
   `/v1` route table in step — a route added to one without the other fails.
 - Every test must assert an observable outcome and must be able to fail.
@@ -115,4 +137,5 @@ must stay in sync with this file.
   `docs:`, `test:`, `chore:`).
 - `.env` and everything it holds are **never** committed. `.venv/`, `data/`,
   `dist/`, `build/`, `*.sqlite3`, `*.log` and `__pycache__/` are git-ignored.
+  `.dockerignore` keeps `.env` out of the image as well.
 - Push only when asked.

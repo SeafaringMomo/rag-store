@@ -13,14 +13,14 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from rag_mcp.sdk import validation
-from rag_mcp.sdk.audit import AuditLog
-from rag_mcp.sdk.auth import (SCOPE_READ, SCOPE_WRITE, ScopeGuardMiddleware,
+from rag_store.sdk import validation
+from rag_store.sdk.audit import AuditLog
+from rag_store.sdk.auth import (SCOPE_READ, SCOPE_WRITE, ScopeGuardMiddleware,
                               StaticTokenVerifier)
-from rag_mcp.sdk.middleware import AuditMiddleware
-from rag_mcp.sdk.settings import McpSettings, load_settings
-from rag_mcp.vector import contracts
-from rag_mcp.vector.service import VectorStore, VectorStoreError
+from rag_store.sdk.middleware import AuditMiddleware
+from rag_store.sdk.settings import McpSettings, load_settings
+from rag_store.vector import contracts
+from rag_store.vector.service import VectorStore, VectorStoreError
 
 logger = logging.getLogger(__name__)
 

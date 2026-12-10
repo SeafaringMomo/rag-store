@@ -8,7 +8,7 @@ from mcp import Client
 
 from tests.test_mcp_vector import payload, run, settings_for
 
-from rag_mcp.sdk.audit import AuditLog
+from rag_store.sdk.audit import AuditLog
 
 
 class FakeObjectStore:
@@ -35,14 +35,14 @@ class FakeObjectStore:
 
     def stat_object(self, key, bucket=None) -> dict:
         if key not in self.objects:
-            from rag_mcp.object.service import ObjectStoreError
+            from rag_store.object.service import ObjectStoreError
             raise ObjectStoreError(f"no such object {key}")
         return {"bucket": bucket or "test-documents", "key": key,
                 "size": len(self.objects[key]), "etag": "etag",
                 "content_type": "text/plain", "last_modified": None}
 
     def get_object(self, key, bucket=None, max_bytes=None) -> dict:
-        from rag_mcp.object.service import ObjectStoreError
+        from rag_store.object.service import ObjectStoreError
         data = self.objects.get(key)
         if data is None:
             raise ObjectStoreError(f"no such object {key}")
@@ -79,7 +79,7 @@ class FakeObjectStore:
 
 @pytest.fixture()
 def object_server(tmp_path, monkeypatch):
-    from rag_mcp.object import server as object_server_module
+    from rag_store.object import server as object_server_module
 
     store = FakeObjectStore()
     monkeypatch.setattr(object_server_module, "ObjectStore", lambda *a, **k: store)
@@ -108,7 +108,7 @@ def test_put_then_get_roundtrip(object_server) -> None:
 
 
 def test_inline_get_rejects_oversized_objects(tmp_path, monkeypatch) -> None:
-    from rag_mcp.object import server as object_server_module
+    from rag_store.object import server as object_server_module
 
     store = FakeObjectStore()
     store.objects["documents/big/original.pdf"] = b"x" * 4096

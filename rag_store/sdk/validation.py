@@ -16,7 +16,7 @@ from typing import Any, Sequence, TypeVar
 import numpy as np
 from pydantic import BaseModel, ValidationError
 
-from rag_mcp.sdk import metrics
+from rag_store.sdk import metrics
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -70,6 +70,47 @@ def bounded_top_k(value: int, maximum: int = 50) -> int:
     if value < 1 or value > maximum:
         raise ValidationFailure(f"top_k must be between 1 and {maximum}")
     return value
+
+
+def bounded_limit(value: int, maximum: int = 1000) -> int:
+    """Page size for a listing; 1..maximum, so one call cannot ask for all rows."""
+    if value < 1 or value > maximum:
+        raise ValidationFailure(f"limit must be between 1 and {maximum}")
+    return value
+
+
+def bounded_ttl(value: int, minimum: int = 60, maximum: int = 7 * 24 * 3600) -> int:
+    """Presigned-URL lifetime; the floor prevents a URL that is already expired."""
+    if value < minimum or value > maximum:
+        raise ValidationFailure(
+            f"expires_in must be between {minimum} and {maximum} seconds")
+    return value
+
+
+def bounded_depth(value: int, maximum: int = 3) -> int:
+    """Traversal depth. Bounded because variable-length Cypher grows fast."""
+    if value < 1 or value > maximum:
+        raise ValidationFailure(f"depth must be between 1 and {maximum}")
+    return value
+
+
+# Entity ids are bound as Cypher *parameters*, so they never need character
+# escaping for safety. The rule here is hygiene plus the length the store's
+# index expects: no control characters, no backticks (which would be confusing
+# next to label quoting), and not only whitespace. Unicode is allowed because
+# LightRAG entities are frequently Chinese names.
+_ENTITY_FORBIDDEN = re.compile(r"[\x00-\x1f\x7f`]")
+
+
+def entity_id(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        raise ValidationFailure("entity_id must not be empty")
+    if len(text) > 255:
+        raise ValidationFailure("entity_id exceeds 255 characters")
+    if _ENTITY_FORBIDDEN.search(text):
+        raise ValidationFailure("entity_id must not contain control characters or backticks")
+    return text
 
 
 def non_empty_text(value: str, field: str, maximum: int) -> str:

@@ -1,74 +1,95 @@
-# rag_mcp
+# rag-store
 
-Milvus 与 MinIO 的存储服务，通过 **MCP** 和普通 **REST/JSON** 两种接口暴露。
-一个进程同时提供两个服务、它们前面的网关，以及给不装 MCP SDK 的调用方准备的
-`/v1` REST 接口。与任何具体的 RAG 应用解耦，可以单独部署、单独升级。
+数据库与 RAG 应用之间的存储网关，前端是 **REST/JSON**（主协议），后端是三个
+实体：Milvus（chunk 向量）、MinIO（原件与产物）、Neo4j（知识图谱）。一个进程
+组装三个后端、鉴权、审计与 `/v1` 接口；`/mcp/*` 是给 MCP 原生客户端的兼容
+适配层，默认关闭。
+
+以容器方式部署，不发布 Python wheel。与任何具体的 RAG 应用解耦。
 
 ```
-rag_mcp/                 该仓库根目录
-  rag_mcp/               Python 包
-    sdk/                 鉴权中间件、审计、Schema 校验、metrics
-    vector/              Milvus 服务（读/写 chunk 向量）
-    object/              MinIO 服务（原件与产物）
-    gateway/             MCP 路由 + OAuth 2.1 授权服务器
-    rest/                /v1 REST 表面
-  tests/                 进程内契约测试
-  scripts/               打包脚本
+rag_store/                 该仓库根目录
+  rag_store/               Python 包
+    sdk/                  鉴权、审计、配置、Schema 校验、metrics
+    vector/               Milvus 后端（chunk 读写与检索）
+    object/               MinIO 后端（对象、列举、预签名）
+    graph/                Neo4j 后端（实体、:DIRECTED 关系、遍历）
+    rest/                 /v1 REST 表面（主协议）
+    gateway/              组装、OAuth 2.1、health、可选 MCP 挂载
+  tests/                  进程内契约测试（不需要 Milvus / MinIO / Neo4j）
+  Dockerfile              两阶段构建，非 root，/data 卷
   pyproject.toml
 ```
 
-## 安装
+## 架构定位
 
-```bash
-uv venv --python 3.12
-uv pip install -e '.[test]'      # 开发
-# 或安装构建好的 wheel
-pip install dist/rag_mcp-0.1.0-py3-none-any.whl
+RAG 应用不 import 本包，只通过 HTTP 访问网关。三种接口共享同一套后端实现：
+
+```
+RAG 应用 ──HTTP/JSON──> /v1  ──┐
+                                ├── VectorStore ── Milvus
+MCP 客户端 ──JSON-RPC──> /mcp/* ─┤   ObjectStore ── MinIO
+                                └── GraphStore  ── Neo4j
 ```
 
-wheel 只依赖存储与传输栈（`mcp`、`pymilvus`、`minio`、`numpy`、`pydantic`、
-`prometheus-client`、`python-dotenv`、`uvicorn`），**不会**带进聊天模型客户端、
-文档解析器或 PDF 库。
+MCP 只是适配层：工具与 REST 调用同一个 store 方法，因此两条路不会漂移。
+它默认关闭（`RAG_STORE_MCP_ENABLED=false`），因为 MCP 的 Streamable HTTP
+会引入会话状态，而网关需要无状态、可水平复制。
 
 ## 配置
 
 ```bash
-cp .env.example .env             # 填写 Milvus / MinIO 地址与凭据
+cp .env.example .env             # 填写 Milvus / MinIO / Neo4j 地址与凭据
 ```
 
-`.env` 放在**仓库根目录**（或启动目录，或 `RAG_MCP_ENV_FILE` 指定的路径）。
-`.env` 含密钥，已被 `.gitignore` 忽略，不要提交。
+`.env` 含密钥，已被 `.gitignore` 忽略，不要提交。容器部署不用 `.env`，直接
+通过环境变量传入；`RAG_STORE_HOME` 指定相对路径的根（容器里是 `/data`）。
 
-主要配置项：
+主要配置项（完整清单见 `.env.example`）：
 
 | 变量 | 说明 |
 | --- | --- |
 | `MILVUS_URI` / `MILVUS_TOKEN` / `MILVUS_DATABASE` / `MILVUS_COLLECTION` | Milvus 连接与默认集合 |
 | `MINIO_ENDPOINT` / `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` / `MINIO_BUCKET` | MinIO 连接与默认桶 |
-| `MCP_GATEWAY_HOST` / `MCP_GATEWAY_PORT` | 网关监听地址；**必须是回环地址** |
-| `MCP_PUBLIC_URL` | 网关对外 URL（经反向代理时填它） |
-| `MCP_AUTH_MODE` | `dev`（静态 token）或 `oauth`（授权码 + PKCE） |
-| `MCP_DEV_TOKEN` / `MCP_DEV_SCOPES` | dev 模式的 token 与作用域 |
-| `MCP_ADMIN_PASSWORD` | oauth 模式确认页密码 |
-| `MCP_MAX_INLINE_KB` | 对象内联上限，超过则走预签名 |
-| `MCP_AUDIT_DATABASE` | 审计库路径（默认 `data/mcp_audit.sqlite3`） |
+| `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` / `NEO4J_DATABASE` | Neo4j 连接 |
+| `KB_NEO4J_WORKSPACE`（或 `NEO4J_WORKSPACE`） | 节点标签，**必须与查询端一致**；留空为 `base` |
+| `NEO4J_BATCH_SIZE` | 图批量写的事务大小（默认 1000） |
+| `RAG_STORE_GATEWAY_HOST` / `RAG_STORE_GATEWAY_PORT` | 监听地址与端口 |
+| `RAG_STORE_PUBLIC_URL` | 对外 URL（经反向代理时填它） |
+| `RAG_STORE_AUTH_MODE` | `dev`（静态 token）或 `oauth`（授权码 + PKCE） |
+| `RAG_STORE_DEV_TOKEN` / `RAG_STORE_DEV_SCOPES` | dev 模式的 token 与作用域 |
+| `RAG_STORE_ADMIN_PASSWORD` | oauth 模式确认页密码 |
+| `RAG_STORE_REST_ENABLED` / `RAG_STORE_MCP_ENABLED` | 分别控制 `/v1` 与 `/mcp/*` |
+| `RAG_STORE_ALLOW_PUBLIC_BIND` | 允许绑定非回环地址（见下） |
+| `RAG_STORE_MAX_INLINE_KB` | 对象内联上限，超过则走预签名 |
+| `RAG_STORE_AUDIT_DATABASE` | 审计与 OAuth token 库路径（默认 `data/audit.sqlite3`） |
 
-完整清单见 `.env.example`。
+旧的 `MCP_*` 变量名仍可读取（一个版本内兼容），新部署请用 `RAG_STORE_*`。
 
 ## 运行
 
+容器（推荐）：
+
 ```bash
-.venv/bin/python -m rag_mcp.gateway.main   # 或安装后的 mcp-gateway
+docker build -t rag-store .
+docker run --rm -p 127.0.0.1:8765:8765 -v rag-store-data:/data \
+  --env-file .env.rag-store rag-store
 ```
 
-默认监听 `127.0.0.1:8765`，挂载：
+源码直接运行（开发）：
+
+```bash
+.venv/bin/python -m rag_store.gateway.main   # 或安装后的 rag-store
+```
+
+默认监听 `127.0.0.1:8765`。接口：
 
 | 接口 | 路径 | 用途 |
 | --- | --- | --- |
-| MCP | `POST /mcp/vector`、`POST /mcp/object` | MCP 客户端（Claude Desktop、Inspector、SDK） |
-| REST | `/v1/...` | 任何 HTTP 客户端 |
-| 运维 | `GET /healthz`、`GET /metrics` | 负载均衡、Prometheus |
-| 发现 | `GET /v1/openapi.json`、`/.well-known/oauth-protected-resource/mcp/vector` | 类型化客户端、OAuth |
+| REST | `/v1/...` | **主协议**，任何 HTTP 客户端 |
+| 发现 | `GET /v1/openapi.json` | 生成类型化客户端 |
+| MCP（可选） | `POST /mcp/vector`、`/mcp/object`、`/mcp/graph` | MCP 客户端 |
+| 运维 | `GET /healthz`、`GET /metrics` | 存活探针、Prometheus |
 
 `/v1` 路由：
 
@@ -79,27 +100,42 @@ GET    /v1/vector/collections
 POST   /v1/vector/collections
 GET    /v1/vector/collections/{collection}
 POST   /v1/vector/chunks/search
+POST   /v1/vector/collections/{collection}/chunks/backfill
 GET    /v1/vector/collections/{collection}/documents/{document_id}/chunks
 PUT    /v1/vector/collections/{collection}/documents/{document_id}/chunks
 DELETE /v1/vector/collections/{collection}/documents/{document_id}
 GET    /v1/objects
+DELETE /v1/objects?prefix=
+POST   /v1/objects/buckets
 PUT    /v1/objects/{key}
 GET    /v1/objects/{key}
 HEAD   /v1/objects/{key}
 DELETE /v1/objects/{key}
+POST   /v1/objects/{key}/presign
+GET    /v1/graph/health
+GET    /v1/graph/nodes
+POST   /v1/graph/nodes
+GET    /v1/graph/nodes/{entity_id}
+DELETE /v1/graph/nodes/{entity_id}
+GET    /v1/graph/nodes/{entity_id}/neighbors
+GET    /v1/graph/nodes/{entity_id}/subgraph
+GET    /v1/graph/edges
+POST   /v1/graph/edges
+GET    /v1/graph/search
 ```
 
-完整请求/响应说明见 [`rag_mcp/INTERFACE.md`](rag_mcp/INTERFACE.md)。
+完整请求/响应说明见 [`rag_store/INTERFACE.md`](rag_store/INTERFACE.md)。
 
 ### 对外开放
 
-网关只允许绑定回环地址：它承载 bearer token 和未加密的确认表单。要从局域网或
-公网访问，请在前面放一个终止 TLS 的反向代理，并把 `MCP_PUBLIC_URL` 设成代理
-对外暴露的地址。
+网关承载 bearer token 和未加密的确认表单，所以默认只允许绑定回环地址。
+容器需要绑 `0.0.0.0`，因此镜像默认设置 `RAG_STORE_ALLOW_PUBLIC_BIND=true`；
+该开关还要求 `RAG_STORE_AUTH_MODE=oauth` 且 `RAG_STORE_ADMIN_PASSWORD` 非空，
+否则拒绝启动。TLS 必须由反向代理终结，`RAG_STORE_PUBLIC_URL` 设为代理地址。
 
 ## 被 RAG 应用使用
 
-工作台（例如 SimpleRAG）只需要知道**怎么连到网关**，不需要 import 本包：
+应用只需要知道**怎么连到网关**：
 
 ```
 MCP_STORAGE_MODE=gateway
@@ -111,19 +147,13 @@ MCP_DEV_TOKEN=<与这里一致>
 MCP_MAX_INLINE_KB=1024
 ```
 
-`MCP_AUTH_MODE`、`MCP_DEV_TOKEN` 与端口在两侧必须一致。
-
-## 打包
-
-```bash
-scripts/build_rag_mcp_wheel.sh           # 输出 dist/rag_mcp-0.1.0-py3-none-any.whl
-```
+`MCP_AUTH_MODE`、`MCP_DEV_TOKEN` 与端口在两侧必须一致。应用侧变量名暂未随本
+仓库改名，见 `SimpleRAG` 的 `.env.example`。
 
 ## 测试
 
 ```bash
-.venv/bin/python -m pytest tests -q      # 进程内契约测试，不需要 Milvus / MinIO
+.venv/bin/python -m pytest tests -q      # 进程内契约测试
 ```
 
-`MCP_AUTH_MODE=dev` 时服务接受 `MCP_DEV_TOKEN`，可以直接用 MCP Inspector 连接，
-无需 OAuth 往返。
+测试在驱动边界打桩，不需要 Milvus / MinIO / Neo4j 在跑。

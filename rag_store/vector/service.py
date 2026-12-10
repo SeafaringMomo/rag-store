@@ -15,7 +15,7 @@ from typing import Any, Iterable, Sequence
 
 from pymilvus import DataType, MilvusClient
 
-from rag_mcp.sdk.settings import McpSettings, StorageEndpoints, load_settings
+from rag_store.sdk.settings import McpSettings, StorageEndpoints, load_settings
 
 logger = logging.getLogger(__name__)
 

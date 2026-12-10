@@ -13,7 +13,7 @@ from html import escape
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse
 
-from rag_mcp.gateway.oauth_provider import SimpleOAuthProvider
+from rag_store.gateway.oauth_provider import SimpleOAuthProvider
 
 _CSP = ("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
 

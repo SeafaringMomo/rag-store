@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rag-mcp"
-version = "0.1.0"
-description = "MCP + REST gateway over Milvus and MinIO, deployable independently of any RAG application."
+name = "rag-store"
+version = "0.2.0"
+description = "REST-first storage gateway over Milvus, MinIO and Neo4j, with a thin MCP adapter."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -17,10 +17,11 @@ classifiers = [
 ]
 
 # The runtime set is deliberately the storage + transport stack only: no
-# openai, no markitdown, no pymupdf. That is what lets a RAG application install
-# this wheel without inheriting the workbench's dependencies.
+# openai, no markitdown, no pymupdf. REST is the primary protocol; `mcp` is
+# kept for the adapter and is not required by the REST surface.
 dependencies = [
     "mcp>=2.3,<3",
+    "neo4j>=5,<7",
     "prometheus-client>=0.20,<1",
     "pymilvus>=2.5,<3",
     "minio>=7.2,<8",
@@ -34,24 +35,25 @@ dependencies = [
 test = ["pytest>=8", "pytest-asyncio>=0.24"]
 
 [project.urls]
-Homepage = "https://github.com/SeafaringMomo/rag_mcp"
+Homepage = "https://github.com/SeafaringMomo/rag_store"
 
 [project.scripts]
-# One entry point starts both services and the gateway. The gateway is not an
-# optional add-on: it is the only thing that terminates auth and routes the
-# two MCP mounts, so shipping the services without it would deploy an open
-# storage endpoint.
-mcp-gateway = "rag_mcp.gateway.main:main"
-# `python -m rag_mcp.gateway.main` works too (guarded in the module).
+# One entry point starts the gateway: `/v1` REST by default, the MCP mounts only
+# when explicitly enabled. The gateway is not an optional add-on — it is the
+# only thing that terminates auth, so shipping the backends without it would
+# deploy an open storage endpoint.
+rag-store = "rag_store.gateway.main:main"
+# `python -m rag_store.gateway.main` works too (guarded in the module).
 
-# Standard src-less layout: `rag_mcp/` beside this file is the package, so the
+# Standard src-less layout: `rag_store/` beside this file is the package, so the
 # repository can be run and tested from its root.
 [tool.setuptools]
-packages = ["rag_mcp", "rag_mcp.sdk", "rag_mcp.vector",
-            "rag_mcp.object", "rag_mcp.gateway", "rag_mcp.rest"]
+packages = ["rag_store", "rag_store.sdk", "rag_store.vector",
+            "rag_store.object", "rag_store.graph", "rag_store.gateway",
+            "rag_store.rest"]
 
 [tool.setuptools.package-data]
-rag_mcp = ["INTERFACE.md"]
+rag_store = ["INTERFACE.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

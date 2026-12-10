@@ -1,17 +1,18 @@
-"""REST/JSON surface over the same two services the MCP tools wrap.
+"""REST/JSON surface: the primary protocol of this gateway.
 
-Not every RAG stack speaks MCP. `rag_mcp.rest` exposes the identical operations
-as plain HTTP + JSON, so an integration only needs an HTTP client: the same
-Collections, the same chunk contracts, the same scopes, the same audit trail.
+A RAG application talks to `/v1` with an HTTP client and an OpenAPI document.
+The MCP mounts are a compatibility adapter over the same three backends
+(vector, object, graph), not a second implementation: every handler here calls
+the store directly, never through JSON-RPC, so a change in storage behaviour
+lands on both surfaces at once and they cannot drift.
 
 Design rules this module keeps:
 
-* **One implementation.** Handlers call `VectorStore` / `ObjectStore` directly,
-  exactly as the MCP tools do — never through JSON-RPC. A change in storage
-  behaviour therefore lands on both surfaces at once, and they cannot drift.
-* **Same contracts.** Responses are the pydantic models from `rag_mcp.vector`
-  and `rag_mcp.object`, serialised as-is, so a client can generate types from
-  `<base>/v1/openapi.json` and get what the MCP tools return.
+* **One implementation.** Handlers call `VectorStore` / `ObjectStore` /
+  `GraphStore` directly. The MCP tools wrap the same methods.
+* **Same contracts.** Responses are the pydantic models from `rag_store.vector`,
+  `rag_store.object` and `rag_store.graph`, serialised as-is, so a client can
+  generate types from `<base>/v1/openapi.json` and get what the tools return.
 * **Same auth.** A bearer token verified by the gateway's OAuth store (or the
   dev token) carries `rag:read` / `rag:write`; each route declares the scope it
   needs and `ScopeGuard` enforces it before the handler runs.
@@ -29,17 +30,19 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from rag_mcp.object import contracts as object_contracts
-from rag_mcp.sdk import metrics, validation
-from rag_mcp.sdk.audit import AuditLog
-from rag_mcp.sdk.auth import (SCOPE_READ, SCOPE_WRITE, Caller, ERROR_UNAUTHORIZED,
-                              caller_from_token)
-from rag_mcp.sdk.settings import McpSettings, load_settings
-from rag_mcp.vector import contracts as vector_contracts
-from rag_mcp.vector.service import VectorStore, VectorStoreError
+from rag_store.graph import contracts as graph_contracts
+from rag_store.object import contracts as object_contracts
+from rag_store.sdk import metrics, validation
+from rag_store.sdk.audit import AuditLog
+from rag_store.sdk.auth import (SCOPE_READ, SCOPE_WRITE, Caller, ERROR_UNAUTHORIZED,
+                                 caller_from_token)
+from rag_store.sdk.settings import McpSettings, load_settings
+from rag_store.vector import contracts as vector_contracts
+from rag_store.vector.service import VectorStore, VectorStoreError
 
 SERVER_VECTOR = "vector"
 SERVER_OBJECT = "object"
+SERVER_GRAPH = "graph"
 
 
 # ------------------------------------------------------------------ requests
@@ -79,6 +82,29 @@ class ObjectPutRequest(BaseModel):
     content_type: str = "application/octet-stream"
 
 
+class PresignRequest(BaseModel):
+    method: Literal["GET", "PUT"] = "GET"
+    expires_in: int | None = None
+
+
+class BucketCreate(BaseModel):
+    bucket: str | None = Field(default=None, description="Defaults to MINIO_BUCKET")
+
+
+class BackfillRequest(BaseModel):
+    document_id: str
+    items: list[dict] = Field(min_length=1,
+                              description="One {chunk_id, title?, url?, page?, section?}")
+
+
+class GraphNodesWrite(BaseModel):
+    nodes: list[dict] = Field(min_length=1)
+
+
+class GraphEdgesWrite(BaseModel):
+    edges: list[dict] = Field(min_length=1)
+
+
 # ----------------------------------------------------------------- responses
 class RestHealth(BaseModel):
     status: Literal["connected", "error"]
@@ -88,6 +114,7 @@ class RestHealth(BaseModel):
     rest_base: str
     vector: dict[str, Any] = Field(default_factory=dict)
     object: dict[str, Any] = Field(default_factory=dict)
+    graph: dict[str, Any] = Field(default_factory=dict)
 
 
 class ErrorBody(BaseModel):
@@ -113,6 +140,7 @@ class RestContext:
     audit: AuditLog
     vector: VectorStore
     objects: Any  # ObjectStore, imported lazily to keep startup cheap
+    graph: Any    # GraphStore, same reason
 
 
 def _json(model: BaseModel, status: int = 200) -> JSONResponse:
@@ -135,6 +163,12 @@ def _require(caller: Caller, scope: str) -> None:
         raise RestError(403, "insufficient_scope",
                         f"this credential has {caller.scope_text or 'no scopes'}; "
                         f"{scope} is required")
+
+
+async def _has_body(request: Request) -> bool:
+    """True when the request carries a body; lets a POST body be optional."""
+    body = await request.body()
+    return bool(body.strip())
 
 
 async def _body(request: Request, model: type[BaseModel]) -> BaseModel:
@@ -208,24 +242,29 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
 
 # ------------------------------------------------------------------ handlers
 async def health(request: Request, ctx: RestContext, _caller: Caller) -> Response:
+    """Every configured backend, each reported independently.
+
+    Overall `status` is `connected` only when all of them are: a caller that
+    gets `connected` can assume no backend is silently down, and a partial
+    failure still names which one it was.
+    """
     vector = ctx.vector.health()
     objects = ctx.objects.health()
-    connected = vector.get("status") == "connected" and objects.get("status") == "connected"
+    graph = ctx.graph.health()
+    connected = all(part.get("status") == "connected"
+                    for part in (vector, objects, graph))
     return _json(RestHealth(
         status="connected" if connected else "error",
-        gateway="rag-mcp", version=ctx.settings.service_version,
+        gateway="rag-store", version=ctx.settings.service_version,
         auth_mode=ctx.settings.auth_mode, rest_base=ctx.settings.rest_base_url,
-        vector=vector, object=objects))
+        vector=vector, object=objects, graph=graph))
 
 
 # ------------------------------------------------------------------- routes
 def routes(settings: McpSettings | None = None) -> list[Route]:
     """The `/v1` REST surface. Mounted under `/v1` by the gateway."""
     settings = settings or load_settings()
-    from rag_mcp.object.service import ObjectStore
-
-    ctx = RestContext(settings=settings, audit=AuditLog(settings.audit_database),
-                      vector=VectorStore(settings), objects=ObjectStore(settings))
+    ctx = rest_context(settings)
 
     def vector_routes() -> list[Route]:
         async def collections(request, c, caller) -> Response:
@@ -307,9 +346,24 @@ def routes(settings: McpSettings | None = None) -> list[Route]:
             payload = c.vector.delete_chunks(client, collection=name, document_id=doc)
             return _json(vector_contracts.DeleteResult.model_validate(payload))
 
+        async def backfill(request, c, caller) -> Response:
+            name = validation.collection_name(
+                request.path_params["collection"])
+            body: BackfillRequest = await _body(request, BackfillRequest)
+            doc = validation.document_id(body.document_id)
+            for item in body.items:
+                if not isinstance(item, dict) or not item.get("chunk_id"):
+                    raise RestError(422, "invalid_request", "each item needs a chunk_id")
+            client = c.vector.client(timeout=30)
+            payload = c.vector.backfill_metadata(
+                client, collection=name, document_id=doc, items=body.items)
+            return _json(vector_contracts.BackfillResult.model_validate(payload))
+
         return [
             _route("/vector/collections", ["GET"], SCOPE_READ, SERVER_VECTOR,
                    "collections_list", collections),
+            _route("/vector/collections/{collection}/chunks/backfill", ["POST"],
+                   SCOPE_WRITE, SERVER_VECTOR, "chunks_backfill_meta", backfill),
             _route("/vector/collections", ["POST"], SCOPE_WRITE, SERVER_VECTOR,
                    "collection_ensure", create_collection),
             _route("/vector/collections/{collection}", ["GET"], SCOPE_READ, SERVER_VECTOR,
@@ -364,9 +418,44 @@ def routes(settings: McpSettings | None = None) -> list[Route]:
             payload = c.objects.remove_object(key, bucket=bucket)
             return _json(object_contracts.RemoveResult.model_validate(payload))
 
+        async def presign(request, c, caller) -> Response:
+            key = validation.object_key(request.path_params["key"])
+            body = PresignRequest() if not await _has_body(request) else \
+                await _body(request, PresignRequest)
+            ttl = None
+            if body.expires_in is not None:
+                ttl = validation.bounded_ttl(body.expires_in)
+            payload = c.objects.presign(key, body.method,
+                                        request.query_params.get("bucket") or None, ttl)
+            return _json(object_contracts.PresignResult.model_validate(payload))
+
+        async def ensure_bucket(request, c, caller) -> Response:
+            body = BucketCreate() if not await _has_body(request) else \
+                await _body(request, BucketCreate)
+            _store, created = c.objects.ensure_bucket(bucket=body.bucket)
+            return _json(object_contracts.BucketResult.model_validate(
+                {"bucket": body.bucket or c.settings.minio_bucket, "created": created}))
+
+        async def remove_prefix(request, c, caller) -> Response:
+            prefix = validation.object_prefix(request.query_params.get("prefix", ""))
+            bucket = request.query_params.get("bucket") or None
+            limit = validation.bounded_limit(
+                int(request.query_params.get("limit", 1000)), maximum=5000)
+            payload = c.objects.remove_prefix(prefix, bucket, limit)
+            return _json(object_contracts.RemoveResult.model_validate(payload))
+
         return [
             _route("/objects", ["GET"], SCOPE_READ, SERVER_OBJECT,
                    "object_list", list_objects),
+            # Declared before the catch-all `{key:path}` routes: a prefix delete
+            # and a key delete share a path shape, and Starlette matches in
+            # declaration order.
+            _route("/objects", ["DELETE"], SCOPE_WRITE, SERVER_OBJECT,
+                   "object_remove_prefix", remove_prefix),
+            _route("/objects/buckets", ["POST"], SCOPE_WRITE, SERVER_OBJECT,
+                   "bucket_ensure", ensure_bucket),
+            _route("/objects/{key:path}/presign", ["POST"], SCOPE_WRITE,
+                   SERVER_OBJECT, "object_presign", presign),
             _route("/objects/{key:path}", ["PUT"], SCOPE_WRITE, SERVER_OBJECT,
                    "object_put", put_object),
             _route("/objects/{key:path}", ["GET"], SCOPE_READ, SERVER_OBJECT,
@@ -375,6 +464,101 @@ def routes(settings: McpSettings | None = None) -> list[Route]:
                    "object_stat", stat_object),
             _route("/objects/{key:path}", ["DELETE"], SCOPE_WRITE, SERVER_OBJECT,
                    "object_remove", delete_object),
+        ]
+
+    def graph_routes() -> list[Route]:
+        async def health_graph(request, c, caller) -> Response:
+            return _json(graph_contracts.GraphHealth.model_validate(c.graph.health()))
+
+        async def node_get(request, c, caller) -> Response:
+            entity_id = validation.entity_id(request.path_params["entity_id"])
+            node = c.graph.get_node(entity_id)
+            if node is None:
+                raise RestError(404, "not_found",
+                                f"no node with entity_id {entity_id!r}")
+            return _json(graph_contracts.GraphNode.model_validate(node))
+
+        async def nodes_list(request, c, caller) -> Response:
+            payload = c.graph.list_nodes(
+                entity_type=request.query_params.get("entity_type", ""),
+                limit=validation.bounded_limit(
+                    int(request.query_params.get("limit", 100))),
+                cursor=request.query_params.get("cursor", ""))
+            return _json(graph_contracts.GraphNodeList.model_validate(payload))
+
+        async def edges_list(request, c, caller) -> Response:
+            payload = c.graph.list_edges(
+                limit=validation.bounded_limit(
+                    int(request.query_params.get("limit", 100))),
+                cursor=request.query_params.get("cursor", ""))
+            return _json(graph_contracts.GraphEdgeList.model_validate(payload))
+
+        async def neighbors(request, c, caller) -> Response:
+            entity_id = validation.entity_id(request.path_params["entity_id"])
+            payload = c.graph.neighbors(
+                entity_id, limit=validation.bounded_limit(
+                    int(request.query_params.get("limit", 100))))
+            return _json(graph_contracts.NeighborList.model_validate(payload))
+
+        async def subgraph(request, c, caller) -> Response:
+            entity_id = validation.entity_id(request.path_params["entity_id"])
+            depth = validation.bounded_depth(int(request.query_params.get("depth", 1)))
+            limit = validation.bounded_limit(
+                int(request.query_params.get("limit", 200)), maximum=1000)
+            payload = c.graph.subgraph(entity_id, depth=depth, limit=limit)
+            return _json(graph_contracts.GraphSubgraph.model_validate(payload))
+
+        async def search(request, c, caller) -> Response:
+            query = validation.non_empty_text(
+                request.query_params.get("q", ""), "q", 512)
+            limit = validation.bounded_limit(
+                int(request.query_params.get("limit", 20)), maximum=100)
+            payload = c.graph.search(query, limit=limit)
+            return _json(graph_contracts.GraphSearchResult.model_validate(payload))
+
+        async def nodes_upsert(request, c, caller) -> Response:
+            body: GraphNodesWrite = await _body(request, GraphNodesWrite)
+            parsed = [graph_contracts.NodeUpsert.model_validate(n).model_dump()
+                      for n in body.nodes]
+            written = c.graph.upsert_nodes(parsed)
+            return _json(graph_contracts.GraphWriteResult(
+                workspace=c.settings.graph_workspace, nodes_written=written))
+
+        async def edges_upsert(request, c, caller) -> Response:
+            body: GraphEdgesWrite = await _body(request, GraphEdgesWrite)
+            parsed = [graph_contracts.EdgeUpsert.model_validate(e).model_dump()
+                      for e in body.edges]
+            written = c.graph.upsert_edges(parsed)
+            return _json(graph_contracts.GraphWriteResult(
+                workspace=c.settings.graph_workspace, edges_written=written))
+
+        async def node_delete(request, c, caller) -> Response:
+            entity_id = validation.entity_id(request.path_params["entity_id"])
+            removed = c.graph.delete_node(entity_id)
+            return _json(graph_contracts.GraphDeleteResult(
+                workspace=c.settings.graph_workspace, removed=removed))
+
+        return [
+            _route("/graph/health", ["GET"], SCOPE_READ, SERVER_GRAPH,
+                   "health", health_graph),
+            _route("/graph/nodes", ["GET"], SCOPE_READ, SERVER_GRAPH,
+                   "graph_nodes_list", nodes_list),
+            _route("/graph/nodes", ["POST"], SCOPE_WRITE, SERVER_GRAPH,
+                   "graph_nodes_upsert", nodes_upsert),
+            _route("/graph/nodes/{entity_id}", ["GET"], SCOPE_READ, SERVER_GRAPH,
+                   "graph_node_get", node_get),
+            _route("/graph/nodes/{entity_id}", ["DELETE"], SCOPE_WRITE, SERVER_GRAPH,
+                   "graph_node_delete", node_delete),
+            _route("/graph/nodes/{entity_id}/neighbors", ["GET"], SCOPE_READ,
+                   SERVER_GRAPH, "graph_neighbors", neighbors),
+            _route("/graph/nodes/{entity_id}/subgraph", ["GET"], SCOPE_READ,
+                   SERVER_GRAPH, "graph_subgraph", subgraph),
+            _route("/graph/edges", ["GET"], SCOPE_READ, SERVER_GRAPH,
+                   "graph_edges_list", edges_list),
+            _route("/graph/edges", ["POST"], SCOPE_WRITE, SERVER_GRAPH,
+                   "graph_edges_upsert", edges_upsert),
+            _route("/graph/search", ["GET"], SCOPE_READ, SERVER_GRAPH,
+                   "graph_search", search),
         ]
 
     async def openapi_doc(request: Request, ctx: RestContext, _caller: Caller) -> Response:
@@ -386,6 +570,7 @@ def routes(settings: McpSettings | None = None) -> list[Route]:
         _route("/health", ["GET"], SCOPE_READ, "gateway", "rest_health", health),
         *vector_routes(),
         *object_routes(),
+        *graph_routes(),
     ]
 
 
@@ -400,14 +585,22 @@ def openapi(settings: McpSettings | None = None) -> dict:
     from pydantic.json_schema import models_json_schema
 
     models = [CollectionCreate, ChunksSearchRequest, ChunksWriteRequest,
-              ObjectPutRequest, RestHealth, ErrorBody,
+              ObjectPutRequest, PresignRequest, BucketCreate, BackfillRequest,
+              GraphNodesWrite, GraphEdgesWrite, RestHealth, ErrorBody,
               vector_contracts.CollectionList, vector_contracts.CollectionInfo,
               vector_contracts.EnsureCollectionResult, vector_contracts.SearchResult,
               vector_contracts.DocumentChunks, vector_contracts.UpsertResult,
               vector_contracts.DeleteResult,
               object_contracts.ObjectList, object_contracts.ObjectWritten,
               object_contracts.ObjectPayload, object_contracts.ObjectStat,
-              object_contracts.RemoveResult]
+              object_contracts.RemoveResult, object_contracts.PresignResult,
+              object_contracts.BucketResult,
+              vector_contracts.BackfillResult,
+              graph_contracts.GraphHealth, graph_contracts.GraphNode,
+              graph_contracts.GraphNodeList, graph_contracts.GraphEdge,
+              graph_contracts.GraphEdgeList, graph_contracts.NeighborList,
+              graph_contracts.GraphSubgraph, graph_contracts.GraphSearchResult,
+              graph_contracts.GraphWriteResult, graph_contracts.GraphDeleteResult]
     _, generated = models_json_schema(
         [(model, "validation") for model in models],
         ref_template="#/components/schemas/{model}")
@@ -480,6 +673,91 @@ def openapi(settings: McpSettings | None = None) -> dict:
                         {"name": "limit", "in": "query", "schema": {"type": "integer",
                                                                     "default": 1000}}],
                     "responses": {"200": ok(object_contracts.ObjectList), **errors}}},
+        "/v1/vector/collections/{collection}/chunks/backfill": {
+            "post": {"operationId": "chunks_backfill_meta",
+                     "summary": "Fill title/url/page on stored chunks without re-embedding",
+                     "security": [{"bearer": []}],
+                     "parameters": [_path_param("collection")],
+                     "requestBody": body(BackfillRequest),
+                     "responses": {"200": ok(vector_contracts.BackfillResult), **errors}}},
+        "/v1/objects/buckets": {
+            "post": {"operationId": "bucket_ensure",
+                     "summary": "Create the bucket if it does not exist (idempotent)",
+                     "security": [{"bearer": []}], "requestBody": body(BucketCreate),
+                     "responses": {"200": ok(object_contracts.BucketResult), **errors}}},
+        "/v1/objects/{key}/presign": {
+            "post": {"operationId": "object_presign",
+                     "summary": "Time-limited URL to read or write the object directly",
+                     "security": [{"bearer": []}],
+                     "parameters": [_path_param("key")],
+                     "requestBody": body(PresignRequest),
+                     "responses": {"200": ok(object_contracts.PresignResult), **errors}}},
+        "/v1/graph/health": {
+            "get": {"operationId": "graph_health",
+                    "summary": "Neo4j connectivity and workspace counts",
+                    "security": [{"bearer": []}],
+                    "responses": {"200": ok(graph_contracts.GraphHealth), **errors}}},
+        "/v1/graph/nodes": {
+            "get": {"operationId": "graph_nodes_list", "summary": "Page of entities",
+                    "security": [{"bearer": []}],
+                    "parameters": [
+                        {"name": "entity_type", "in": "query",
+                         "schema": {"type": "string"}},
+                        {"name": "cursor", "in": "query", "schema": {"type": "string"}},
+                        {"name": "limit", "in": "query",
+                         "schema": {"type": "integer", "default": 100}}],
+                    "responses": {"200": ok(graph_contracts.GraphNodeList), **errors}},
+            "post": {"operationId": "graph_nodes_upsert", "summary": "Merge entities",
+                     "security": [{"bearer": []}], "requestBody": body(GraphNodesWrite),
+                     "responses": {"200": ok(graph_contracts.GraphWriteResult),
+                                   **errors}}},
+        "/v1/graph/nodes/{entity_id}": {
+            "get": {"operationId": "graph_node_get", "summary": "One entity",
+                    "security": [{"bearer": []}],
+                    "parameters": [_path_param("entity_id")],
+                    "responses": {"200": ok(graph_contracts.GraphNode),
+                                  "404": err, **errors}},
+            "delete": {"operationId": "graph_node_delete",
+                       "summary": "Delete an entity and its edges",
+                       "security": [{"bearer": []}],
+                       "parameters": [_path_param("entity_id")],
+                       "responses": {"200": ok(graph_contracts.GraphDeleteResult),
+                                     **errors}}},
+        "/v1/graph/nodes/{entity_id}/neighbors": {
+            "get": {"operationId": "graph_neighbors",
+                    "summary": "Relationships touching an entity, with direction",
+                    "security": [{"bearer": []}],
+                    "parameters": [_path_param("entity_id")],
+                    "responses": {"200": ok(graph_contracts.NeighborList), **errors}}},
+        "/v1/graph/nodes/{entity_id}/subgraph": {
+            "get": {"operationId": "graph_subgraph",
+                    "summary": "An entity and everything within N hops",
+                    "security": [{"bearer": []}],
+                    "parameters": [_path_param("entity_id")],
+                    "responses": {"200": ok(graph_contracts.GraphSubgraph), **errors}}},
+        "/v1/graph/edges": {
+            "get": {"operationId": "graph_edges_list", "summary": "Page of relations",
+                    "security": [{"bearer": []}],
+                    "parameters": [
+                        {"name": "cursor", "in": "query", "schema": {"type": "string"}},
+                        {"name": "limit", "in": "query",
+                         "schema": {"type": "integer", "default": 100}}],
+                    "responses": {"200": ok(graph_contracts.GraphEdgeList), **errors}},
+            "post": {"operationId": "graph_edges_upsert", "summary": "Merge relations",
+                     "security": [{"bearer": []}], "requestBody": body(GraphEdgesWrite),
+                     "responses": {"200": ok(graph_contracts.GraphWriteResult),
+                                   **errors}}},
+        "/v1/graph/search": {
+            "get": {"operationId": "graph_search",
+                    "summary": "Entities whose id or description contains q",
+                    "security": [{"bearer": []}],
+                    "parameters": [
+                        {"name": "q", "in": "query", "required": True,
+                         "schema": {"type": "string"}},
+                        {"name": "limit", "in": "query",
+                         "schema": {"type": "integer", "default": 20}}],
+                    "responses": {"200": ok(graph_contracts.GraphSearchResult),
+                                  **errors}}},
         "/v1/objects/{key}": {
             "put": {"operationId": "object_put", "summary": "Write an object (base64 body)",
                     "security": [{"bearer": []}],
@@ -502,11 +780,11 @@ def openapi(settings: McpSettings | None = None) -> dict:
     return {
         "openapi": "3.1.0",
         "info": {
-            "title": "rag-mcp gateway",
+            "title": "rag-store gateway",
             "version": settings.service_version,
-            "description": ("REST/JSON surface over the Milvus vector store and the MinIO "
-                            "object store. The same operations are exposed as MCP tools at "
-                            "/mcp/vector and /mcp/object."),
+            "description": ("REST/JSON surface over the Milvus vector store, the MinIO "
+                            "object store and the Neo4j graph store. The same operations "
+                            "are available as MCP tools when RAG_STORE_MCP_ENABLED=true."),
         },
         "servers": [{"url": settings.rest_base_url}],
         "components": {"schemas": schemas, "securitySchemes": {"bearer": {
@@ -523,7 +801,9 @@ def _path_param(name: str) -> dict:
 def rest_context(settings: McpSettings | None = None) -> RestContext:
     """The shared stores, for `app.state.rest` and for tests."""
     settings = settings or load_settings()
-    from rag_mcp.object.service import ObjectStore
+    from rag_store.graph.service import GraphStore
+    from rag_store.object.service import ObjectStore
 
     return RestContext(settings=settings, audit=AuditLog(settings.audit_database),
-                       vector=VectorStore(settings), objects=ObjectStore(settings))
+                       vector=VectorStore(settings), objects=ObjectStore(settings),
+                       graph=GraphStore(settings))

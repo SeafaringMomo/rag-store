@@ -1,0 +1,142 @@
+"""Wire contracts for the graph (Neo4j) backend.
+
+The schema is LightRAG's, not ours: nodes carry their identifier in
+`entity_id`, every node has the workspace label, and edges are `:DIRECTED` with
+`description` / `keywords` / `weight` / `source_id`. Keeping these names means
+an application that already writes the graph through LightRAG can read and
+extend it through the gateway without a migration.
+
+Only the properties LightRAG defines are promoted to typed fields. Anything
+else a writer puts on a node or edge is preserved in `extra` and round-trips
+unchanged, so the gateway is not a lossy view of the graph.
+"""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class GraphHealth(BaseModel):
+    status: Literal["connected", "error"]
+    uri: str = ""
+    database: str = ""
+    workspace: str = ""
+    node_count: int = 0
+    edge_count: int = 0
+    error: str | None = None
+
+
+class GraphNode(BaseModel):
+    """One entity.
+
+    `entity_id` is the identifier the graph is keyed on; `labels` lists every
+    node label so a caller can see whether it also carries a type label (e.g.
+    `person`), which LightRAG does not require but does preserve.
+    """
+
+    entity_id: str = Field(description="Identifier the node is keyed on")
+    labels: list[str] = Field(default_factory=list,
+                              description="Node labels, workspace label included")
+    entity_type: str = Field(default="", description="Category, as LightRAG stores it")
+    description: str = ""
+    source_id: str = ""
+    file_path: str = ""
+    extra: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Properties with no typed field; preserved verbatim")
+
+
+class GraphEdge(BaseModel):
+    source: str = Field(description="entity_id of the source node")
+    target: str = Field(description="entity_id of the target node")
+    description: str = ""
+    keywords: str = ""
+    weight: float = 0.0
+    source_id: str = ""
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class GraphNodeList(BaseModel):
+    workspace: str
+    count: int = 0
+    truncated: bool = False
+    next_cursor: str | None = None
+    nodes: list[GraphNode] = Field(default_factory=list)
+
+
+class GraphEdgeList(BaseModel):
+    workspace: str
+    count: int = 0
+    truncated: bool = False
+    next_cursor: str | None = None
+    edges: list[GraphEdge] = Field(default_factory=list)
+
+
+class NeighborEdge(BaseModel):
+    neighbor: str
+    direction: Literal["out", "in", "both"]
+    edge: GraphEdge
+
+
+class NeighborList(BaseModel):
+    workspace: str
+    entity_id: str
+    count: int = 0
+    truncated: bool = False
+    neighbors: list[NeighborEdge] = Field(default_factory=list)
+
+
+class GraphSubgraph(BaseModel):
+    """A node, its neighbours, and the edges between them — one round trip."""
+
+    workspace: str
+    entity_id: str
+    depth: int = 1
+    nodes: list[GraphNode] = Field(default_factory=list)
+    edges: list[GraphEdge] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class GraphSearchHit(BaseModel):
+    entity_id: str
+    score: float = 0.0
+    entity_type: str = ""
+    description: str = ""
+
+
+class GraphSearchResult(BaseModel):
+    workspace: str
+    query: str
+    total: int = 0
+    hits: list[GraphSearchHit] = Field(default_factory=list)
+
+
+class NodeUpsert(BaseModel):
+    entity_id: str
+    entity_type: str = ""
+    description: str = ""
+    source_id: str = ""
+    file_path: str = ""
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class EdgeUpsert(BaseModel):
+    source: str
+    target: str
+    description: str = ""
+    keywords: str = ""
+    weight: float = 0.0
+    source_id: str = ""
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class GraphWriteResult(BaseModel):
+    workspace: str
+    nodes_written: int = 0
+    edges_written: int = 0
+
+
+class GraphDeleteResult(BaseModel):
+    workspace: str
+    removed: int = 0

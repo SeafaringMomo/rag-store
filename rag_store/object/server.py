@@ -14,14 +14,14 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from rag_mcp.object import contracts
-from rag_mcp.object.service import ObjectStore, ObjectStoreError
-from rag_mcp.sdk import validation
-from rag_mcp.sdk.audit import AuditLog
-from rag_mcp.sdk.auth import (SCOPE_READ, SCOPE_WRITE, ScopeGuardMiddleware,
+from rag_store.object import contracts
+from rag_store.object.service import ObjectStore, ObjectStoreError
+from rag_store.sdk import validation
+from rag_store.sdk.audit import AuditLog
+from rag_store.sdk.auth import (SCOPE_READ, SCOPE_WRITE, ScopeGuardMiddleware,
                               StaticTokenVerifier)
-from rag_mcp.sdk.middleware import AuditMiddleware
-from rag_mcp.sdk.settings import McpSettings, load_settings
+from rag_store.sdk.middleware import AuditMiddleware
+from rag_store.sdk.settings import McpSettings, load_settings
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +52,7 @@ def build_server(settings: McpSettings | None = None,
                  token_verifier: TokenVerifier | None = None) -> MCPServer:
     """Construct the object MCP service.
 
-    Auth mirrors `rag_mcp.vector.server.build_server`: a gateway-supplied
+    Auth mirrors `rag_store.vector.server.build_server`: a gateway-supplied
     verifier in `oauth` mode, the shared dev token otherwise.
     """
     settings = settings or load_settings()

@@ -16,7 +16,7 @@ import urllib3
 from minio import Minio
 from minio.error import S3Error
 
-from rag_mcp.sdk.settings import McpSettings, StorageEndpoints, load_settings
+from rag_store.sdk.settings import McpSettings, StorageEndpoints, load_settings
 
 logger = logging.getLogger(__name__)
 

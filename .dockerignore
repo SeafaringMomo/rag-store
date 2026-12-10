@@ -1,0 +1,22 @@
+# Build-only context: `.env` holds the real credentials and must never enter an
+# image layer, and the local venv/test caches are not part of the service.
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+data/
+*.sqlite3
+*.log
+.git/
+.gitignore
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+tests/
+scripts/
+Dockerfile
+.dockerignore

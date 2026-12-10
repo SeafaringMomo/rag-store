@@ -13,8 +13,8 @@ from types import SimpleNamespace
 import pytest
 from starlette.testclient import TestClient
 
-from rag_mcp.gateway import main as gateway_main
-from rag_mcp.sdk.settings import McpSettings
+from rag_store.gateway import main as gateway_main
+from rag_store.sdk.settings import McpSettings
 
 
 def settings_for(tmp_path: Path, **overrides) -> McpSettings:
@@ -25,12 +25,14 @@ def settings_for(tmp_path: Path, **overrides) -> McpSettings:
         access_token_ttl=3600, refresh_token_ttl=3600,
         max_body_bytes=8 * 1024 * 1024, max_inline_object_bytes=1024 * 1024,
         presign_ttl=900, service_version="test", rest_enabled=True,
-        settings_database=tmp_path / "usage.sqlite3",
+        mcp_enabled=True,
         audit_database=tmp_path / "audit.sqlite3",
         milvus_uri="http://127.0.0.1:19530", milvus_token="", milvus_database="",
         milvus_collection="tmp_documents", minio_endpoint="127.0.0.1:9000",
         minio_access_key="minioadmin", minio_secret_key="minioadmin",
-        minio_bucket="test-documents", minio_secure=False)
+        minio_bucket="test-documents", minio_secure=False,
+        neo4j_uri="bolt://127.0.0.1:7687", neo4j_user="neo4j",
+        neo4j_password="pw", neo4j_database="neo4j", neo4j_workspace="")
     base.update(overrides)
     return McpSettings(**base)
 
@@ -118,6 +120,89 @@ class FakeObjectStore:
         return {"bucket": bucket or "test-documents", "removed": 1, "keys": [key]}
 
 
+class FakeGraphStore:
+    """Stands in for Neo4j: the REST layer is what these tests pin."""
+
+    def __init__(self) -> None:
+        self.nodes: dict[str, dict] = {}
+        self.edges: list[dict] = []
+
+    def health(self) -> dict:
+        return {"status": "connected", "uri": "bolt://fake:7687", "database": "neo4j",
+                "workspace": "base", "node_count": len(self.nodes),
+                "edge_count": len(self.edges), "error": None}
+
+    def get_node(self, entity_id):
+        return self.nodes.get(entity_id)
+
+    def list_nodes(self, entity_type="", limit=100, cursor=""):
+        items = sorted(self.nodes.values(), key=lambda n: n["entity_id"])
+        if entity_type:
+            items = [n for n in items if n.get("entity_type") == entity_type]
+        if cursor:
+            items = [n for n in items if n["entity_id"] > cursor]
+        page = items[:limit]
+        return {"workspace": "base", "count": len(page),
+                "truncated": len(items) > limit, "next_cursor": None,
+                "nodes": page}
+
+    def list_edges(self, limit=100, cursor=""):
+        page = self.edges[:limit]
+        return {"workspace": "base", "count": len(page),
+                "truncated": len(self.edges) > limit, "next_cursor": None,
+                "edges": page}
+
+    def neighbors(self, entity_id, limit=100):
+        out = [{"neighbor": e["target"] if e["source"] == entity_id else e["source"],
+                "direction": "out" if e["source"] == entity_id else "in",
+                "edge": e}
+               for e in self.edges if entity_id in (e["source"], e["target"])][:limit]
+        return {"workspace": "base", "entity_id": entity_id, "count": len(out),
+                "truncated": False, "neighbors": out}
+
+    def subgraph(self, entity_id, depth=1, limit=200):
+        neighbor_ids = {e["target"] if e["source"] == entity_id else e["source"]
+                        for e in self.edges if entity_id in (e["source"], e["target"])}
+        nodes = [self.nodes[i] for i in ({entity_id} | neighbor_ids) if i in self.nodes]
+        edges = [e for e in self.edges
+                 if e["source"] in {n["entity_id"] for n in nodes}
+                 and e["target"] in {n["entity_id"] for n in nodes}]
+        return {"workspace": "base", "entity_id": entity_id, "depth": depth,
+                "nodes": nodes, "edges": edges, "truncated": False}
+
+    def search(self, query, limit=20):
+        hits = [{"entity_id": n["entity_id"], "score": 1.0,
+                 "entity_type": n.get("entity_type", ""),
+                 "description": n.get("description", "")}
+                for n in self.nodes.values()
+                if query.lower() in n["entity_id"].lower()][:limit]
+        return {"workspace": "base", "query": query, "total": len(hits), "hits": hits}
+
+    def upsert_nodes(self, nodes):
+        for node in nodes:
+            existing = self.nodes.get(node["entity_id"], {})
+            merged = {**existing, **node}
+            merged.setdefault("extra", {})
+            self.nodes[node["entity_id"]] = merged
+        return len(nodes)
+
+    def upsert_edges(self, edges):
+        self.edges.extend(edges)
+        return len(edges)
+
+    def delete_node(self, entity_id):
+        existed = self.nodes.pop(entity_id, None) is not None
+        self.edges = [e for e in self.edges
+                      if entity_id not in (e["source"], e["target"])]
+        return 1 if existed else 0
+
+    def delete_edge(self, source, target):
+        before = len(self.edges)
+        self.edges = [e for e in self.edges
+                      if not (e["source"] == source and e["target"] == target)]
+        return before - len(self.edges)
+
+
 @pytest.fixture()
 def rest_app(monkeypatch, tmp_path):
     """The gateway with faked services; returns (client, vector, objects)."""
@@ -134,24 +219,22 @@ def rest_app(monkeypatch, tmp_path):
             streamable_http_app=lambda **_: Starlette(routes=[]))
         return server
 
-    monkeypatch.setattr("rag_mcp.vector.server.build_server", fake_build_server)
-    monkeypatch.setattr("rag_mcp.object.server.build_server", fake_build_server)
+    monkeypatch.setattr("rag_store.vector.server.build_server", fake_build_server)
+    monkeypatch.setattr("rag_store.object.server.build_server", fake_build_server)
 
-    vector, objects = FakeVectorStore(), FakeObjectStore()
-    import rag_mcp.rest as rest
-
-    real = rest.rest_context
+    vector, objects, graph = FakeVectorStore(), FakeObjectStore(), FakeGraphStore()
+    import rag_store.rest as rest
 
     def fake_context(settings=None):
         return rest.RestContext(settings=settings or rest.load_settings(),
                                 audit=rest.AuditLog(tmp_path / "audit.sqlite3"),
-                                vector=vector, objects=objects)
+                                vector=vector, objects=objects, graph=graph)
 
     monkeypatch.setattr(rest, "rest_context", fake_context)
     monkeypatch.setattr(gateway_main, "build_app", gateway_main.build_app)
     app = gateway_main.build_app(settings_for(tmp_path))
     with TestClient(app, base_url="http://127.0.0.1:8765") as client:
-        yield client, vector, objects
+        yield client, vector, objects, graph
 
 
 AUTH = {"Authorization": "Bearer test-token"}
@@ -159,7 +242,7 @@ AUTH = {"Authorization": "Bearer test-token"}
 
 # ------------------------------------------------------------------- auth
 def test_rest_requires_a_bearer_token(rest_app) -> None:
-    client, _, _ = rest_app
+    client, *_ = rest_app
 
     response = client.get("/v1/health")
 
@@ -169,7 +252,7 @@ def test_rest_requires_a_bearer_token(rest_app) -> None:
 
 
 def test_rest_rejects_a_wrong_token(rest_app) -> None:
-    client, _, _ = rest_app
+    client, *_ = rest_app
 
     response = client.get("/v1/health", headers={"Authorization": "Bearer nope"})
 
@@ -177,7 +260,7 @@ def test_rest_rejects_a_wrong_token(rest_app) -> None:
 
 
 def test_rest_accepts_the_dev_token(rest_app) -> None:
-    client, _, _ = rest_app
+    client, *_ = rest_app
 
     response = client.get("/v1/health", headers=AUTH)
 
@@ -187,14 +270,14 @@ def test_rest_accepts_the_dev_token(rest_app) -> None:
 
 def test_a_read_only_token_cannot_write(rest_app, monkeypatch) -> None:
     """The scope the route declares is enforced before the handler runs."""
-    import rag_mcp.rest as rest
+    import rag_store.rest as rest
 
     class ReadOnly:
         client_id, subject, scopes = "reader", "reader", ["rag:read"]
 
     monkeypatch.setattr(rest, "_caller", lambda request: rest.Caller(
         client_id="reader", subject="reader", scopes=frozenset({"rag:read"})))
-    client, vector, _ = rest_app
+    client, vector, *_ = rest_app
 
     response = client.post("/v1/vector/collections", headers=AUTH,
                            json={"collection": "c1", "dimension": 2})
@@ -206,7 +289,7 @@ def test_a_read_only_token_cannot_write(rest_app, monkeypatch) -> None:
 
 # ----------------------------------------------------------------- vector
 def test_search_returns_the_chunk_contract(rest_app) -> None:
-    client, _, _ = rest_app
+    client, *_ = rest_app
     vector = base64.b64encode(b"\x00\x00\x80\x3f").decode()  # 1.0 as float32
 
     response = client.post("/v1/vector/chunks/search", headers=AUTH,
@@ -222,7 +305,7 @@ def test_search_returns_the_chunk_contract(rest_app) -> None:
 
 
 def test_upsert_sends_per_chunk_provenance(rest_app) -> None:
-    client, vector, _ = rest_app
+    client, vector, *_ = rest_app
     v1 = base64.b64encode(b"\x00\x00\x80\x3f").decode()
     v2 = base64.b64encode(b"\x00\x00\x00\x40").decode()
 
@@ -239,7 +322,7 @@ def test_upsert_sends_per_chunk_provenance(rest_app) -> None:
 
 def test_upsert_rejects_a_body_collection_that_differs_from_the_path(rest_app) -> None:
     """A typo must not write the document into a different collection."""
-    client, vector, _ = rest_app
+    client, vector, *_ = rest_app
     v = base64.b64encode(b"\x00\x00\x80\x3f").decode()
 
     response = client.put(
@@ -251,7 +334,7 @@ def test_upsert_rejects_a_body_collection_that_differs_from_the_path(rest_app) -
 
 
 def test_upsert_rejects_mismatched_provenance(rest_app) -> None:
-    client, vector, _ = rest_app
+    client, vector, *_ = rest_app
     v = base64.b64encode(b"\x00\x00\x80\x3f").decode()
 
     response = client.put(
@@ -264,7 +347,7 @@ def test_upsert_rejects_mismatched_provenance(rest_app) -> None:
 
 
 def test_list_chunks_reads_back_provenance(rest_app) -> None:
-    client, _, _ = rest_app
+    client, *_ = rest_app
 
     response = client.get(
         "/v1/vector/collections/tmp_documents/documents/doc1/chunks", headers=AUTH)
@@ -277,7 +360,7 @@ def test_list_chunks_reads_back_provenance(rest_app) -> None:
 
 # ----------------------------------------------------------------- object
 def test_object_round_trip(rest_app) -> None:
-    client, _, _ = rest_app
+    client, *_ = rest_app
     body = {"data": base64.b64encode(b"hello").decode(), "content_type": "text/plain"}
 
     assert client.put("/v1/objects/documents/d1/a.md", headers=AUTH,
@@ -295,7 +378,7 @@ def test_object_round_trip(rest_app) -> None:
 
 def test_object_path_traversal_is_refused(rest_app) -> None:
     """`..` in a key must never reach the object store."""
-    client, _, _ = rest_app
+    client, *_ = rest_app
 
     # Percent-encoded so the HTTP client does not collapse it client-side: the
     # server is what must refuse it.
@@ -307,7 +390,7 @@ def test_object_path_traversal_is_refused(rest_app) -> None:
 
 # ------------------------------------------------------------------ openapi
 def test_openapi_describes_every_route(rest_app) -> None:
-    client, _, _ = rest_app
+    client, *_ = rest_app
 
     response = client.get("/v1/openapi.json", headers=AUTH)
 
@@ -341,8 +424,8 @@ def test_oauth_mode_rejects_requests_without_a_token(monkeypatch, tmp_path) -> N
             session_manager=SimpleNamespace(run=run),
             streamable_http_app=lambda **_: Starlette(routes=[]))
 
-    monkeypatch.setattr("rag_mcp.vector.server.build_server", fake_build_server)
-    monkeypatch.setattr("rag_mcp.object.server.build_server", fake_build_server)
+    monkeypatch.setattr("rag_store.vector.server.build_server", fake_build_server)
+    monkeypatch.setattr("rag_store.object.server.build_server", fake_build_server)
 
     settings = settings_for(tmp_path, auth_mode="oauth")
     gateway_main.build_app(settings)
@@ -356,9 +439,9 @@ def test_interface_document_lists_every_route() -> None:
     A route added to the code but missing from the doc (or the reverse) is the
     failure this guards: the document names routes as `/v1/...` literals.
     """
-    from rag_mcp.rest import routes
+    from rag_store.rest import routes
 
-    documented = (Path(__file__).resolve().parents[1] / "rag_mcp" / "INTERFACE.md").read_text()
+    documented = (Path(__file__).resolve().parents[1] / "rag_store" / "INTERFACE.md").read_text()
     import re
 
     declared = set()
@@ -373,3 +456,96 @@ def test_interface_document_lists_every_route() -> None:
 
     missing = sorted(path for path in declared if path not in documented)
     assert not missing, f"routes missing from INTERFACE.md: {missing}"
+
+
+# ----------------------------------------------------------------- graph
+def test_graph_health_reports_the_workspace_counts(rest_app) -> None:
+    client, _, _, graph = rest_app
+
+    response = client.get("/v1/graph/health", headers=AUTH)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "connected"
+    assert body["workspace"] == "base"
+
+
+def test_graph_node_round_trip(rest_app) -> None:
+    client, _, _, graph = rest_app
+
+    written = client.post("/v1/graph/nodes", headers=AUTH,
+                          json={"nodes": [{"entity_id": "阿里巴巴",
+                                           "entity_type": "organization"}]})
+    assert written.status_code == 200
+    assert written.json()["nodes_written"] == 1
+
+    read = client.get("/v1/graph/nodes/阿里巴巴", headers=AUTH)
+    assert read.status_code == 200
+    assert read.json()["entity_type"] == "organization"
+
+
+def test_graph_missing_node_is_404(rest_app) -> None:
+    client, _, _, _ = rest_app
+
+    response = client.get("/v1/graph/nodes/nope", headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.json()["error"] == "not_found"
+
+
+def test_graph_edges_require_write_scope(rest_app, monkeypatch) -> None:
+    """A read-only credential must not be able to rewrite the graph."""
+    import rag_store.rest as rest
+
+    monkeypatch.setattr(rest, "_caller", lambda request: rest.Caller(
+        client_id="reader", subject="reader", scopes=frozenset({"rag:read"})))
+    client, _, _, graph = rest_app
+
+    response = client.post("/v1/graph/nodes", headers=AUTH,
+                           json={"nodes": [{"entity_id": "x"}]})
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "insufficient_scope"
+    assert graph.nodes == {}
+
+
+def test_graph_subgraph_returns_nodes_and_edges(rest_app) -> None:
+    client, _, _, graph = rest_app
+    client.post("/v1/graph/nodes", headers=AUTH,
+                json={"nodes": [{"entity_id": "a"}, {"entity_id": "b"}]})
+    client.post("/v1/graph/edges", headers=AUTH,
+                json={"edges": [{"source": "a", "target": "b"}]})
+
+    response = client.get("/v1/graph/nodes/a/subgraph?depth=1", headers=AUTH)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert {n["entity_id"] for n in body["nodes"]} == {"a", "b"}
+    assert len(body["edges"]) == 1
+
+
+def test_graph_search_requires_a_query(rest_app) -> None:
+    client, _, _, _ = rest_app
+
+    response = client.get("/v1/graph/search", headers=AUTH)
+
+    assert response.status_code == 422
+
+
+def test_graph_search_is_case_insensitive(rest_app) -> None:
+    client, _, _, _ = rest_app
+    client.post("/v1/graph/nodes", headers=AUTH,
+                json={"nodes": [{"entity_id": "Alibaba"}]})
+
+    response = client.get("/v1/graph/search?q=alib", headers=AUTH)
+
+    assert response.status_code == 200
+    assert [h["entity_id"] for h in response.json()["hits"]] == ["Alibaba"]
+
+
+def test_graph_limit_above_the_ceiling_is_refused(rest_app) -> None:
+    client, _, _, _ = rest_app
+
+    response = client.get("/v1/graph/nodes?limit=100000", headers=AUTH)
+
+    assert response.status_code == 422

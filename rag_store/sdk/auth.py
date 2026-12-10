@@ -4,7 +4,7 @@ Two layers, deliberately separate:
 
 * **Transport auth** (RFC 6750 bearer) — the MCP SDK's `BearerAuthBackend`
   rejects a request without a valid token before any tool runs. `StaticTokenVerifier`
-  serves development; the OAuth provider in `rag_mcp.gateway` serves production.
+  serves development; the OAuth provider in `rag_store.gateway` serves production.
 * **Tool authorization** — this module. Every tool declares the scope it needs;
   `ScopeGuardMiddleware` checks the caller's scopes *before* the handler runs and
   records the denial in metrics. The SDK has no opinion about scopes, so this is
@@ -25,7 +25,7 @@ from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.shared.exceptions import MCPError
 
-from rag_mcp.sdk import metrics
+from rag_store.sdk import metrics
 
 logger = logging.getLogger(__name__)
 

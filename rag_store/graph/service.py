@@ -1,0 +1,410 @@
+"""Neo4j-backed graph store: entities, `:DIRECTED` edges, traversal and search.
+
+This is the third backend next to the Milvus vector store and the MinIO object
+store. It speaks LightRAG's schema on purpose (see `rag_store.graph.contracts`)
+so the gateway can serve a graph an existing RAG pipeline already populates
+instead of introducing a parallel one.
+
+Safety rules this module keeps:
+
+* **The workspace label is never string-interpolated without escaping.** Cypher
+  cannot parameterise a label, so it is backtick-escaped and every value is a
+  parameter. A malicious workspace name cannot inject a query.
+* **Writes are batched.** A large import is one `UNWIND` round trip bounded by
+  `NEO4J_BATCH_SIZE`, not one transaction per node.
+* **Reads are bounded.** Every listing takes a `limit` and reports `truncated`
+  rather than silently returning a prefix.
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any, Iterable
+
+from neo4j import Driver, GraphDatabase
+from neo4j.exceptions import AuthError, Neo4jError, ServiceUnavailable
+
+from rag_store.sdk.settings import McpSettings, load_settings
+
+logger = logging.getLogger(__name__)
+
+# Properties promoted to typed columns in the contracts. Everything else is
+# carried through `extra` so a caller's custom property is not lost.
+NODE_KNOWN = ("entity_type", "description", "source_id", "file_path")
+EDGE_KNOWN = ("description", "keywords", "weight", "source_id")
+
+
+class GraphStoreError(RuntimeError):
+    """A graph failure with a message the caller can act on."""
+
+
+def _escape_label(label: str) -> str:
+    """Escape a label for backtick quoting.
+
+    A backtick inside an identifier is escaped by doubling it. This is the only
+    safe way to name a label in Cypher, which has no bind parameters for them.
+    """
+    return label.replace("`", "``")
+
+
+class GraphStore:
+    def __init__(self, settings: McpSettings | None = None,
+                 driver: Driver | None = None):
+        self.settings = settings or load_settings()
+        self._driver = driver
+        self._owns_driver = driver is None
+
+    # ------------------------------------------------------------ client
+    def driver(self) -> Driver:
+        if self._driver is None:
+            self._driver = GraphDatabase.driver(
+                self.settings.neo4j_uri,
+                auth=(self.settings.neo4j_user, self.settings.neo4j_password),
+                # A gateway must fail fast when the graph is down instead of
+                # holding an HTTP request open for a minute.
+                connection_timeout=5,
+                max_connection_lifetime=300)
+        return self._driver
+
+    def close(self) -> None:
+        if self._driver is not None and self._owns_driver:
+            self._driver.close()
+            self._driver = None
+
+    def _session(self):
+        return self.driver().session(database=self.settings.neo4j_database)
+
+    @property
+    def label(self) -> str:
+        """The workspace label, backtick-escaped for use in a query."""
+        return _escape_label(self.settings.graph_workspace)
+
+    # ------------------------------------------------------------ health
+    def health(self) -> dict:
+        base = {"uri": self.settings.neo4j_uri or "",
+                "database": self.settings.neo4j_database,
+                "workspace": self.settings.graph_workspace}
+        if not self.settings.neo4j_uri:
+            return {"status": "error", "error": "NEO4J_URI is not configured", **base}
+        label = self.label
+        try:
+            with self._session() as session:
+                record = session.run(
+                    f"MATCH (n:`{label}`) WITH count(n) AS nodes "
+                    f"MATCH ()-[r:DIRECTED]->() RETURN nodes, count(r) AS edges"
+                ).single()
+                nodes = int(record["nodes"]) if record else 0
+                edges = int(record["edges"]) if record else 0
+            return {"status": "connected", "node_count": nodes,
+                    "edge_count": edges, **base}
+        except (ServiceUnavailable, AuthError, Neo4jError, OSError) as exc:
+            # Reported, not raised: /health must answer even when the graph is
+            # down, so the caller sees which backend is the broken one.
+            return {"status": "error", "error": str(exc)[:300], **base}
+
+    # -------------------------------------------------------------- read
+    def _node_payload(self, node) -> dict:
+        props = dict(node)
+        entity_id = props.pop("entity_id", None)
+        payload = {"entity_id": entity_id or "",
+                   "labels": list(getattr(node, "labels", [])),
+                   "extra": {}}
+        for key in NODE_KNOWN:
+            payload[key] = props.pop(key, "" if key != "entity_type" else "")
+        # Whatever is left is caller-owned; keep it verbatim.
+        payload["extra"] = {k: _plain(v) for k, v in props.items()}
+        return payload
+
+    def _edge_payload(self, rel) -> dict:
+        props = dict(rel)
+        payload = {"source": dict(rel.start_node).get("entity_id", ""),
+                   "target": dict(rel.end_node).get("entity_id", ""),
+                   "extra": {}}
+        for key in EDGE_KNOWN:
+            payload[key] = props.pop(key, 0.0 if key == "weight" else "")
+        payload["weight"] = float(payload.get("weight") or 0.0)
+        payload["extra"] = {k: _plain(v) for k, v in props.items()}
+        return payload
+
+    def get_node(self, entity_id: str) -> dict | None:
+        label = self.label
+        try:
+            with self._session() as session:
+                record = session.run(
+                    f"MATCH (n:`{label}` {{entity_id: $entity_id}}) RETURN n",
+                    entity_id=entity_id).single()
+                return self._node_payload(record["n"]) if record else None
+        except Neo4jError as exc:
+            raise GraphStoreError(f"Neo4j get_node failed for {entity_id}: {exc}") from exc
+
+    def list_nodes(self, *, entity_type: str = "", limit: int = 100,
+                   cursor: str = "") -> dict:
+        """A page of nodes, ordered by `entity_id`.
+
+        Cursor pagination rather than `SKIP`: `SKIP n` walks n rows per page
+        and degrades as the graph grows, while an `entity_id > $after` bound
+        uses the index LightRAG creates.
+        """
+        label = self.label
+        where = ["n.entity_id > $after"] if cursor else []
+        params: dict[str, Any] = {"limit": limit + 1, "after": cursor}
+        if entity_type:
+            where.append("n.entity_type = $entity_type")
+            params["entity_type"] = entity_type
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        query = (f"MATCH (n:`{label}`) {clause} RETURN n "
+                 f"ORDER BY n.entity_id LIMIT $limit")
+        try:
+            with self._session() as session:
+                nodes = [self._node_payload(r["n"]) for r in session.run(query, **params)]
+        except Neo4jError as exc:
+            raise GraphStoreError(f"Neo4j list_nodes failed: {exc}") from exc
+        truncated = len(nodes) > limit
+        nodes = nodes[:limit]
+        return {"workspace": self.settings.graph_workspace, "count": len(nodes),
+                "truncated": truncated, "nodes": nodes,
+                "next_cursor": nodes[-1]["entity_id"] if truncated and nodes else None}
+
+    def list_edges(self, *, limit: int = 100, cursor: str = "") -> dict:
+        """A page of relationships, ordered by `(source, target)`.
+
+        The cursor is `"<source>\\x1f<target>"`, the pair rather than one id,
+        because ordering is on the pair: a source with many outgoing edges
+        spans several pages and resuming at the source alone would repeat them.
+        """
+        label = self.label
+        params: dict[str, Any] = {"limit": limit + 1}
+        if cursor and "\x1f" in cursor:
+            after_source, after_target = cursor.split("\x1f", 1)
+            where = ("WHERE a.entity_id > $after_source "
+                     "OR (a.entity_id = $after_source AND b.entity_id > $after_target) ")
+            params["after_source"] = after_source
+            params["after_target"] = after_target
+        else:
+            where = ""
+        query = (f"MATCH (a:`{label}`)-[r:DIRECTED]->(b:`{label}`) "
+                 f"{where}RETURN a.entity_id AS source, b.entity_id AS target, r "
+                 f"ORDER BY source, target LIMIT $limit")
+        try:
+            with self._session() as session:
+                rows = list(session.run(query, **params))
+        except Neo4jError as exc:
+            raise GraphStoreError(f"Neo4j list_edges failed: {exc}") from exc
+        truncated = len(rows) > limit
+        rows = rows[:limit]
+        edges = []
+        for row in rows:
+            props = dict(row["r"])
+            payload = {"source": row["source"], "target": row["target"], "extra": {}}
+            for key in EDGE_KNOWN:
+                payload[key] = props.pop(key, 0.0 if key == "weight" else "")
+            payload["weight"] = float(payload.get("weight") or 0.0)
+            payload["extra"] = {k: _plain(v) for k, v in props.items()}
+            edges.append(payload)
+        next_cursor = (f"{rows[-1]['source']}\x1f{rows[-1]['target']}"
+                       if truncated and rows else None)
+        return {"workspace": self.settings.graph_workspace, "count": len(edges),
+                "truncated": truncated, "edges": edges, "next_cursor": next_cursor}
+
+    def neighbors(self, entity_id: str, *, limit: int = 100) -> dict:
+        """Every relationship touching `entity_id`, either direction."""
+        label = self.label
+        query = (f"MATCH (n:`{label}` {{entity_id: $entity_id}})-[r:DIRECTED]-(m) "
+                 f"RETURN n.entity_id AS center, m.entity_id AS neighbor, r, "
+                 f"startNode(r).entity_id AS source, endNode(r).entity_id AS target "
+                 f"LIMIT $limit")
+        try:
+            with self._session() as session:
+                rows = list(session.run(query, entity_id=entity_id, limit=limit + 1))
+        except Neo4jError as exc:
+            raise GraphStoreError(f"Neo4j neighbors failed for {entity_id}: {exc}") from exc
+        truncated = len(rows) > limit
+        rows = rows[:limit]
+        out = []
+        for row in rows:
+            props = dict(row["r"])
+            edge = {"source": row["source"], "target": row["target"], "extra": {}}
+            for key in EDGE_KNOWN:
+                edge[key] = props.pop(key, 0.0 if key == "weight" else "")
+            edge["weight"] = float(edge.get("weight") or 0.0)
+            edge["extra"] = {k: _plain(v) for k, v in props.items()}
+            # Direction is computed from the edge, not assumed: `-[r]-` matches
+            # both ways and the caller must know which is which.
+            direction = ("out" if row["source"] == entity_id
+                         else "in" if row["target"] == entity_id else "both")
+            out.append({"neighbor": row["neighbor"], "direction": direction,
+                        "edge": edge})
+        return {"workspace": self.settings.graph_workspace, "entity_id": entity_id,
+                "count": len(out), "truncated": truncated, "neighbors": out}
+
+    def subgraph(self, entity_id: str, *, depth: int = 1, limit: int = 200) -> dict:
+        """The node plus everything within `depth` hops.
+
+        Variable-length Cypher (`*1..n`) cannot take a bound, so `depth` is
+        validated by the caller and interpolated as an integer literal.
+        """
+        label = self.label
+        query = (f"MATCH path = (n:`{label}` {{entity_id: $entity_id}})"
+                 f"-[:DIRECTED*1..{int(depth)}]-(m) "
+                 f"WITH n, m, relationships(path) AS rels LIMIT $limit "
+                 f"RETURN n, m, rels")
+        try:
+            with self._session() as session:
+                rows = list(session.run(query, entity_id=entity_id, limit=limit))
+        except Neo4jError as exc:
+            raise GraphStoreError(f"Neo4j subgraph failed for {entity_id}: {exc}") from exc
+        nodes: dict[str, dict] = {}
+        edges: dict[tuple[str, str], dict] = {}
+        for row in rows:
+            for node in (row["n"], row["m"]):
+                payload = self._node_payload(node)
+                nodes.setdefault(payload["entity_id"], payload)
+            for rel in row["rels"]:
+                edge = self._edge_payload(rel)
+                edges.setdefault((edge["source"], edge["target"]), edge)
+        truncated = len(rows) >= limit
+        return {"workspace": self.settings.graph_workspace, "entity_id": entity_id,
+                "depth": int(depth), "nodes": list(nodes.values()),
+                "edges": list(edges.values()), "truncated": truncated}
+
+    def search(self, query: str, *, limit: int = 20) -> dict:
+        """Substring match over `entity_id` and `description`.
+
+        Deliberately not the full-text index: LightRAG owns that index and
+        creates it with a CJK analyzer, so reusing it here would make the
+        gateway's semantics depend on an index it did not create. A scoring
+        full-text search is a separate feature.
+        """
+        label = self.label
+        cypher = (f"MATCH (n:`{label}`) "
+                  f"WHERE toLower(n.entity_id) CONTAINS toLower($q) "
+                  f"OR toLower(coalesce(n.description, '')) CONTAINS toLower($q) "
+                  f"RETURN n.entity_id AS entity_id, coalesce(n.entity_type, '') AS entity_type, "
+                  f"coalesce(n.description, '') AS description "
+                  f"LIMIT $limit")
+        try:
+            with self._session() as session:
+                rows = list(session.run(cypher, q=query, limit=limit + 1))
+        except Neo4jError as exc:
+            raise GraphStoreError(f"Neo4j search failed: {exc}") from exc
+        total = len(rows)
+        rows = rows[:limit]
+        hits = [{"entity_id": r["entity_id"],
+                 "score": 1.0 if query.lower() in r["entity_id"].lower() else 0.5,
+                 "entity_type": r["entity_type"],
+                 "description": r["description"]} for r in rows]
+        return {"workspace": self.settings.graph_workspace, "query": query,
+                "total": total, "hits": hits}
+
+    # ------------------------------------------------------------- write
+    def upsert_nodes(self, nodes: Iterable[dict]) -> int:
+        label = self.label
+        rows = []
+        for node in nodes:
+            entity_id = (node.get("entity_id") or "").strip()
+            if not entity_id:
+                raise GraphStoreError("every node needs an entity_id")
+            props = {"entity_id": entity_id}
+            for key in NODE_KNOWN:
+                value = node.get(key)
+                if value not in (None, ""):
+                    props[key] = value
+            props.update(node.get("extra") or {})
+            rows.append({"entity_id": entity_id, "props": props})
+        if not rows:
+            return 0
+        # One transaction per batch: a large import is not thousands of
+        # round trips, and a failure leaves a whole batch intact.
+        batch = max(1, int(self.settings.neo4j_batch_size))
+        written = 0
+        try:
+            with self._session() as session:
+                for start in range(0, len(rows), batch):
+                    chunk = rows[start:start + batch]
+                    session.run(
+                        f"UNWIND $rows AS row "
+                        f"MERGE (n:`{label}` {{entity_id: row.entity_id}}) "
+                        f"SET n += row.props",
+                        rows=chunk).consume()
+                    written += len(chunk)
+        except Neo4jError as exc:
+            raise GraphStoreError(f"Neo4j upsert_nodes failed: {exc}") from exc
+        logger.info("Neo4j nodes upserted count=%d label=%s", written,
+                    self.settings.graph_workspace)
+        return written
+
+    def upsert_edges(self, edges: Iterable[dict]) -> int:
+        label = self.label
+        rows = []
+        for edge in edges:
+            source = (edge.get("source") or "").strip()
+            target = (edge.get("target") or "").strip()
+            if not source or not target:
+                raise GraphStoreError("every edge needs a source and a target")
+            props = {}
+            for key in EDGE_KNOWN:
+                value = edge.get(key)
+                if value not in (None, ""):
+                    props[key] = value
+            props.update(edge.get("extra") or {})
+            rows.append({"src": source, "tgt": target, "props": props})
+        if not rows:
+            return 0
+        batch = max(1, int(self.settings.neo4j_batch_size))
+        written = 0
+        try:
+            with self._session() as session:
+                for start in range(0, len(rows), batch):
+                    chunk = rows[start:start + batch]
+                    # ENDs are always written into the label so a traversal
+                    # from the gateway cannot walk into another workspace.
+                    # `MERGE` on an existing pair updates rather than duplicates.
+                    result = session.run(
+                        f"UNWIND $rows AS row "
+                        f"MATCH (a:`{label}` {{entity_id: row.src}}) "
+                        f"MATCH (b:`{label}` {{entity_id: row.tgt}}) "
+                        f"MERGE (a)-[r:DIRECTED]->(b) "
+                        f"SET r += row.props "
+                        f"RETURN count(r) AS n", rows=chunk).single()
+                    written += int(result["n"]) if result else 0
+        except Neo4jError as exc:
+            raise GraphStoreError(f"Neo4j upsert_edges failed: {exc}") from exc
+        logger.info("Neo4j edges upserted count=%d label=%s", written,
+                    self.settings.graph_workspace)
+        return written
+
+    def delete_node(self, entity_id: str) -> int:
+        label = self.label
+        try:
+            with self._session() as session:
+                # DETACH removes the node's edges with it; leaving dangling
+                # rels would corrupt every later traversal.
+                record = session.run(
+                    f"MATCH (n:`{label}` {{entity_id: $entity_id}}) "
+                    f"DETACH DELETE n RETURN count(n) AS removed",
+                    entity_id=entity_id).single()
+        except Neo4jError as exc:
+            raise GraphStoreError(f"Neo4j delete_node failed for {entity_id}: {exc}") from exc
+        return int(record["removed"]) if record else 0
+
+    def delete_edge(self, source: str, target: str) -> int:
+        label = self.label
+        try:
+            with self._session() as session:
+                record = session.run(
+                    f"MATCH (a:`{label}` {{entity_id: $source}})"
+                    f"-[r:DIRECTED]->(b:`{label}` {{entity_id: $target}}) "
+                    f"DELETE r RETURN count(r) AS removed",
+                    source=source, target=target).single()
+        except Neo4jError as exc:
+            raise GraphStoreError(
+                f"Neo4j delete_edge failed for {source}->{target}: {exc}") from exc
+        return int(record["removed"]) if record else 0
+
+
+def _plain(value: Any) -> Any:
+    """Neo4j property values as JSON-native types."""
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return str(value)

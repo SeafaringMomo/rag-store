@@ -14,11 +14,11 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from rag_mcp.gateway import main as gateway_main
-from rag_mcp.gateway.consent import consent_endpoint
-from rag_mcp.gateway.oauth_provider import SimpleOAuthProvider
-from rag_mcp.gateway.store import OAuthStore
-from rag_mcp.sdk.settings import McpSettings
+from rag_store.gateway import main as gateway_main
+from rag_store.gateway.consent import consent_endpoint
+from rag_store.gateway.oauth_provider import SimpleOAuthProvider
+from rag_store.gateway.store import OAuthStore
+from rag_store.sdk.settings import McpSettings
 
 
 def settings_for(tmp_path: Path, **overrides) -> McpSettings:
@@ -28,13 +28,14 @@ def settings_for(tmp_path: Path, **overrides) -> McpSettings:
         dev_scopes="rag:read,rag:write,rag:admin", admin_password="s3cret",
         access_token_ttl=3600, refresh_token_ttl=3600,
         max_body_bytes=8 * 1024 * 1024, max_inline_object_bytes=1024 * 1024,
-        presign_ttl=900, service_version="test",
-        settings_database=tmp_path / "usage.sqlite3",
+        presign_ttl=900, service_version="test", mcp_enabled=True,
         audit_database=tmp_path / "audit.sqlite3",
         milvus_uri="http://127.0.0.1:19530", milvus_token="", milvus_database="",
         milvus_collection="tmp_documents", minio_endpoint="127.0.0.1:9000",
         minio_access_key="minioadmin", minio_secret_key="minioadmin",
-        minio_bucket="test-documents", minio_secure=False)
+        minio_bucket="test-documents", minio_secure=False,
+        neo4j_uri="bolt://127.0.0.1:7687", neo4j_user="neo4j",
+        neo4j_password="pw", neo4j_database="neo4j", neo4j_workspace="")
     base.update(overrides)
     return McpSettings(**base)
 
@@ -72,9 +73,11 @@ def routes_of(app) -> set[str]:
 def fake_services(monkeypatch):
     # Accept the optional verifier: in oauth mode the gateway passes the OAuth
     # provider down to the services through it.
-    monkeypatch.setattr("rag_mcp.vector.server.build_server",
+    monkeypatch.setattr("rag_store.vector.server.build_server",
                         lambda settings, token_verifier=None: FakeService())
-    monkeypatch.setattr("rag_mcp.object.server.build_server",
+    monkeypatch.setattr("rag_store.object.server.build_server",
+                        lambda settings, token_verifier=None: FakeService())
+    monkeypatch.setattr("rag_store.graph.server.build_server",
                         lambda settings, token_verifier=None: FakeService())
 
 
@@ -108,18 +111,52 @@ def test_localhost_is_accepted(fake_services, tmp_path) -> None:
     gateway_main.build_app(settings_for(tmp_path, gateway_host="localhost"))
 
 
-def test_health_reports_mounts_and_mode(fake_services, tmp_path) -> None:
+def test_public_bind_requires_the_explicit_opt_in(fake_services, tmp_path) -> None:
+    """A container binds 0.0.0.0, but only when the operator says so.
+
+    The default must stay refused: without the opt-in every deployment that
+    accidentally sets a non-loopback host would serve bearer tokens over plain
+    HTTP.
+    """
+    with pytest.raises(RuntimeError, match="RAG_STORE_ALLOW_PUBLIC_BIND"):
+        gateway_main.build_app(settings_for(tmp_path, gateway_host="0.0.0.0"))
+
+
+def test_public_bind_opt_in_requires_oauth(fake_services, tmp_path) -> None:
+    with pytest.raises(RuntimeError, match="requires RAG_STORE_AUTH_MODE=oauth"):
+        gateway_main.build_app(settings_for(tmp_path, gateway_host="0.0.0.0",
+                                           allow_public_bind=True))
+
+
+def test_public_bind_opt_in_requires_an_admin_password(fake_services, tmp_path) -> None:
+    with pytest.raises(RuntimeError, match="RAG_STORE_ADMIN_PASSWORD"):
+        gateway_main.build_app(settings_for(tmp_path, gateway_host="0.0.0.0",
+                                           allow_public_bind=True, auth_mode="oauth",
+                                           admin_password=""))
+
+
+def test_public_bind_with_oauth_and_password_is_allowed(fake_services, tmp_path) -> None:
+    """The remaining requirement is a real public URL: the MCP SDK refuses an
+    OAuth issuer that is not HTTPS, which is exactly the reverse-proxy setup a
+    container is expected to sit behind."""
+    gateway_main.build_app(settings_for(
+        tmp_path, gateway_host="0.0.0.0", allow_public_bind=True,
+        auth_mode="oauth", public_url="https://store.example.com"))
+
+
+def test_health_reports_protocols_and_mode(fake_services, tmp_path) -> None:
     app = gateway_main.build_app(settings_for(tmp_path))
     client = TestClient(app)
     body = client.get("/healthz").json()
-    assert body["service"] == "mcp-gateway"
+    assert body["service"] == "rag-store"
     assert body["auth_mode"] == "dev"
-    assert body["mounts"] == ["/mcp/vector", "/mcp/object"]
+    assert body["protocols"]["mcp"] == ["/mcp/vector", "/mcp/object", "/mcp/graph"]
+    assert body["protocols"]["rest"].endswith("/v1")
 
 
 def test_oauth_database_sits_beside_the_audit_log(tmp_path) -> None:
     settings = settings_for(tmp_path)
-    assert gateway_main.oauth_database(settings) == tmp_path / "mcp_oauth.sqlite3"
+    assert gateway_main.oauth_database(settings) == tmp_path / "oauth.sqlite3"
 
 
 # --------------------------------------------------------------- consent
@@ -208,7 +245,7 @@ def test_consent_deny_redirects_with_access_denied(provider) -> None:
 
 
 def test_module_entry_starts_the_server(monkeypatch) -> None:
-    """`python -m rag_mcp.gateway.main` must serve, not exit silently.
+    """`python -m rag_store.gateway.main` must serve, not exit silently.
 
     Without a `__main__` guard the module imports, exits 0 and starts nothing,
     which a deploy script reads as success.
@@ -228,6 +265,6 @@ def test_module_entry_starts_the_server(monkeypatch) -> None:
     monkeypatch.setattr(gateway_main, "build_app", lambda settings: object())
 
     with pytest.raises(SystemExit):
-        runpy.run_module("rag_mcp.gateway.main", run_name="__main__")
+        runpy.run_module("rag_store.gateway.main", run_name="__main__")
 
     assert started["started"] is True

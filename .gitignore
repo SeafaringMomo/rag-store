@@ -11,7 +11,7 @@ __pycache__/
 .venv/
 venv/
 
-# Wheel build output (`scripts/build_rag_mcp_wheel.sh`)
+# Local build output (wheel checks); the release artifact is the Docker image.
 build/
 dist/
 

@@ -26,8 +26,8 @@ from mcp.server.auth.provider import (AccessToken, AuthorizationCode,
 from mcp.shared.auth import (InvalidScopeError, OAuthClientInformationFull,
                              OAuthToken)
 
-from rag_mcp.gateway.store import OAuthStore, access_token_from_row, new_secret, refresh_token_from_row
-from rag_mcp.sdk.auth import ALL_SCOPES
+from rag_store.gateway.store import OAuthStore, access_token_from_row, new_secret, refresh_token_from_row
+from rag_store.sdk.auth import ALL_SCOPES
 
 logger = logging.getLogger(__name__)
 

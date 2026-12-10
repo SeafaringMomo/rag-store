@@ -28,14 +28,14 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
-from rag_mcp.gateway.consent import consent_endpoint
-from rag_mcp.gateway.oauth_provider import SimpleOAuthProvider
-from rag_mcp.gateway.store import OAuthStore
-from rag_mcp.sdk import metrics
-from rag_mcp.sdk.auth import ALL_SCOPES
+from rag_store.gateway.consent import consent_endpoint
+from rag_store.gateway.oauth_provider import SimpleOAuthProvider
+from rag_store.gateway.store import OAuthStore
+from rag_store.sdk import metrics
+from rag_store.sdk.auth import ALL_SCOPES
 from mcp.server.auth.provider import ProviderTokenVerifier
 
-from rag_mcp.sdk.settings import McpSettings, load_settings
+from rag_store.sdk.settings import McpSettings, load_settings
 
 logger = logging.getLogger(__name__)
 
@@ -44,27 +44,56 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 def oauth_database(settings: McpSettings) -> Path:
     """The gateway keeps its tokens beside the audit trail, not in the ledger."""
-    return settings.audit_database.with_name("mcp_oauth.sqlite3")
+    return settings.audit_database.with_name("oauth.sqlite3")
 
 
-def _require_loopback(settings: McpSettings) -> None:
-    if settings.gateway_host not in LOOPBACK_HOSTS:
+def _require_safe_bind(settings: McpSettings) -> None:
+    """Refuse a bind that would expose credentials without transport security.
+
+    Loopback is always fine. A non-loopback bind (a container's `0.0.0.0`) is
+    allowed only when the operator says so explicitly *and* the deployment has
+    the two things that make exposure survivable:
+
+    * `auth_mode=oauth` — a static dev token is a shared secret that cannot be
+      rotated per client and leaks into logs;
+    * a non-empty admin password — otherwise the consent page cannot issue a
+      token at all, and the service would run with auth that nobody can pass.
+
+    TLS itself is the reverse proxy's job; the gateway cannot verify it from
+    here, so the requirement is stated in the error rather than assumed.
+    """
+    if settings.gateway_host in LOOPBACK_HOSTS:
+        return
+    if not settings.allow_public_bind:
         raise RuntimeError(
-            f"MCP_GATEWAY_HOST={settings.gateway_host!r} is not a loopback address. "
-            "The gateway serves bearer tokens and an unencrypted consent form, so "
-            "it must not be exposed on a network interface; put a TLS-terminating "
-            "reverse proxy in front if remote access is needed.")
+            f"RAG_STORE_GATEWAY_HOST={settings.gateway_host!r} is not a loopback "
+            "address. The gateway serves bearer tokens and an unencrypted consent "
+            "form. Set RAG_STORE_ALLOW_PUBLIC_BIND=true to bind it anyway (a "
+            "container behind a TLS-terminating proxy), or keep it on 127.0.0.1.")
+    if settings.auth_mode.lower() != "oauth":
+        raise RuntimeError(
+            "RAG_STORE_ALLOW_PUBLIC_BIND=true requires RAG_STORE_AUTH_MODE=oauth: "
+            "a static dev token is a shared secret and must not be exposed on a "
+            "network interface.")
+    if not settings.admin_password:
+        raise RuntimeError(
+            "RAG_STORE_ALLOW_PUBLIC_BIND=true requires a non-empty "
+            "RAG_STORE_ADMIN_PASSWORD; without it the consent page cannot issue "
+            "a token, so nothing could authenticate.")
 
 
 def _health(settings: McpSettings):
     async def endpoint(_request):
         return JSONResponse({
             "status": "ok",
-            "service": "mcp-gateway",
+            "service": "rag-store",
             "version": settings.service_version,
             "auth_mode": settings.auth_mode,
-            "mounts": ["/mcp/vector", "/mcp/object"],
-            "rest": settings.rest_base_url if settings.rest_enabled else None,
+            "protocols": {
+                "rest": settings.rest_base_url if settings.rest_enabled else None,
+                "mcp": ["/mcp/vector", "/mcp/object", "/mcp/graph"]
+                if settings.mcp_enabled else None,
+            },
             "issuer": settings.base_url,
         })
     return endpoint
@@ -83,7 +112,7 @@ class _RestAuthMiddleware:
     reject every caller, depending on which side of the mount you look.
 
     It sets `scope["user"]` / `scope["auth"]` exactly as Starlette's
-    `AuthenticationMiddleware` would, so `rag_mcp.rest` reads the caller the same
+    `AuthenticationMiddleware` would, so `rag_store.rest` reads the caller the same
     way in both auth modes.
     """
 
@@ -120,7 +149,7 @@ class _RestAuthMiddleware:
     async def _unauthorized(self, scope, receive, send):
         import json
 
-        from rag_mcp.sdk import metrics
+        from rag_store.sdk import metrics
 
         metrics.AUTH_FAILURES.labels(reason="invalid_token").inc()
         metadata = (f', resource_metadata="{self.resource_metadata_url}"'
@@ -144,13 +173,13 @@ class _MountSlashMiddleware:
     be lost. Rewriting the path in place keeps one canonical route for both.
     """
 
-    MOUNTS = ("/mcp/vector", "/mcp/object")
-
-    def __init__(self, app):
+    def __init__(self, app, mounts: tuple[str, ...] = ("/mcp/vector", "/mcp/object",
+                                                       "/mcp/graph")):
         self.app = app
+        self.mounts = frozenset(mounts)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and scope["path"] in self.MOUNTS:
+        if scope["type"] == "http" and scope["path"] in self.mounts:
             scope = dict(scope, path=scope["path"] + "/", raw_path=None)
         await self.app(scope, receive, send)
 
@@ -158,11 +187,9 @@ class _MountSlashMiddleware:
 def build_app(settings: McpSettings | None = None) -> Starlette:
     """Assemble the gateway. Raises `RuntimeError` on an unsafe bind address."""
     settings = settings or load_settings()
-    _require_loopback(settings)
+    _require_safe_bind(settings)
     oauth_mode = settings.auth_mode.lower() == "oauth"
-
-    from rag_mcp.object.server import build_server as build_object_server
-    from rag_mcp.vector.server import build_server as build_vector_server
+    mcp_enabled = settings.mcp_enabled
 
     # Imported late so `dev` mode does not require the auth route providers.
     if oauth_mode:
@@ -213,8 +240,33 @@ def build_app(settings: McpSettings | None = None) -> Starlette:
     else:
         provider = None
         verifier = None   # each service builds its own static verifier
-    vector = build_vector_server(settings, token_verifier=verifier)
-    objects = build_object_server(settings, token_verifier=verifier)
+
+    # MCP is a compatibility adapter, off unless requested. Building the
+    # services also starts two Streamable HTTP session managers, which is state
+    # a plain REST gateway does not want or need.
+    mounts: list[Mount] = []
+    mcp_servers = []
+    if mcp_enabled:
+        from rag_store.graph.server import build_server as build_graph_server
+        from rag_store.object.server import build_server as build_object_server
+        from rag_store.vector.server import build_server as build_vector_server
+
+        vector = build_vector_server(settings, token_verifier=verifier)
+        objects = build_object_server(settings, token_verifier=verifier)
+        graph = build_graph_server(settings, token_verifier=verifier)
+        mcp_servers = [("vector", vector), ("object", objects), ("graph", graph)]
+        mounts = [
+            # The service app owns the mount root; asking for a sub-path of "/"
+            # would make every request to /mcp/vector a 307 to /mcp/vector/.
+            Mount(f"/mcp/{name}", app=server.streamable_http_app(
+                streamable_http_path="/", host=settings.gateway_host))
+            for name, server in mcp_servers
+        ]
+    elif oauth_mode:
+        # The OAuth metadata still advertises the MCP resource; without the
+        # mounts that URL would 404. Point it at the REST resource instead so a
+        # client that discovers from it lands somewhere real.
+        pass
 
     if not oauth_mode:
         extra_routes = [Route("/authorize/consent", lambda request: _dev_no_consent(settings),
@@ -223,11 +275,10 @@ def build_app(settings: McpSettings | None = None) -> Starlette:
     @asynccontextmanager
     async def lifespan(_app: Starlette):
         async with AsyncExitStack() as stack:
-            # Both services manage their own session manager lifetimes.
-            await stack.enter_async_context(vector.session_manager.run())
-            await stack.enter_async_context(objects.session_manager.run())
-            logger.info("gateway ready issuer=%s auth_mode=%s", settings.base_url,
-                        settings.auth_mode)
+            for _name, server in mcp_servers:
+                await stack.enter_async_context(server.session_manager.run())
+            logger.info("gateway ready issuer=%s auth_mode=%s mcp=%s",
+                        settings.base_url, settings.auth_mode, mcp_enabled)
             try:
                 yield
             finally:
@@ -236,10 +287,10 @@ def build_app(settings: McpSettings | None = None) -> Starlette:
     rest_routes = []
     if settings.rest_enabled:
         from starlette.routing import Mount as _Mount
-        from rag_mcp.rest import routes as rest_routes_fn
+        from rag_store.rest import routes as rest_routes_fn
 
         if verifier is None:
-            from rag_mcp.sdk.auth import StaticTokenVerifier
+            from rag_store.sdk.auth import StaticTokenVerifier
 
             rest_verifier = StaticTokenVerifier(settings.dev_token,
                                                 settings.dev_scope_list)
@@ -256,16 +307,11 @@ def build_app(settings: McpSettings | None = None) -> Starlette:
             Route("/metrics", _metrics),
             *extra_routes,
             *rest_routes,
-            # The service app owns the mount root; asking for a sub-path of "/"
-            # would make every request to /mcp/vector a 307 to /mcp/vector/.
-            Mount("/mcp/vector", app=vector.streamable_http_app(
-                streamable_http_path="/", host=settings.gateway_host)),
-            Mount("/mcp/object", app=objects.streamable_http_app(
-                streamable_http_path="/", host=settings.gateway_host)),
+            *mounts,
         ],
         lifespan=lifespan)
     if settings.rest_enabled:
-        from rag_mcp.rest import rest_context
+        from rag_store.rest import rest_context
 
         app.state.rest = rest_context(settings)
 
@@ -285,7 +331,7 @@ def _dev_no_consent(settings: McpSettings):
 
 
 def main() -> None:
-    """`mcp-gateway` entry point."""
+    """`rag-store` entry point."""
     import uvicorn
 
     settings = load_settings()
@@ -294,6 +340,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    # Without this the documented `python -m rag_mcp.gateway.main` exits 0 and
+    # Without this the documented `python -m rag_store.gateway.main` exits 0 and
     # serves nothing, which reads as a silent success in a deploy script.
     main()

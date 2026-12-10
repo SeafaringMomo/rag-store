@@ -16,9 +16,9 @@ import pytest
 from mcp import Client
 from mcp.shared.exceptions import MCPError
 
-from rag_mcp.sdk import validation
-from rag_mcp.sdk.audit import AuditLog
-from rag_mcp.sdk.settings import McpSettings
+from rag_store.sdk import validation
+from rag_store.sdk.audit import AuditLog
+from rag_store.sdk.settings import McpSettings
 
 
 def settings_for(tmp_path: Path, **overrides) -> McpSettings:
@@ -28,7 +28,6 @@ def settings_for(tmp_path: Path, **overrides) -> McpSettings:
         admin_password="", access_token_ttl=3600, refresh_token_ttl=3600,
         max_body_bytes=8 * 1024 * 1024, max_inline_object_bytes=1024 * 1024,
         presign_ttl=900, service_version="test",
-        settings_database=tmp_path / "usage.sqlite3",
         audit_database=tmp_path / "audit.sqlite3",
         milvus_uri="http://127.0.0.1:19530", milvus_token="", milvus_database="",
         milvus_collection="tmp_documents", minio_endpoint="127.0.0.1:9000",
@@ -146,7 +145,7 @@ class FakeVectorStore:
 
 @pytest.fixture()
 def vector_server(tmp_path, monkeypatch):
-    from rag_mcp.vector import server as vector_server_module
+    from rag_store.vector import server as vector_server_module
 
     store = FakeVectorStore()
     monkeypatch.setattr(vector_server_module, "VectorStore", lambda *a, **k: store)
@@ -224,7 +223,7 @@ def test_vector_scopes_are_enforced(vector_server, monkeypatch) -> None:
     server, _, settings = vector_server
     query = validation.encode_vector([0.1, 0.2, 0.3])
 
-    from rag_mcp.sdk import auth
+    from rag_store.sdk import auth
 
     class ReadOnlyToken:
         client_id = "reader"
@@ -247,8 +246,8 @@ def test_vector_scopes_are_enforced(vector_server, monkeypatch) -> None:
 
 def test_vector_backend_down_is_an_audited_tool_error(tmp_path, monkeypatch) -> None:
     """An unreachable Milvus must fail as `is_error`, not as a crash or a hang."""
-    from rag_mcp.vector import server as vector_server_module
-    from rag_mcp.vector.service import VectorStoreError
+    from rag_store.vector import server as vector_server_module
+    from rag_store.vector.service import VectorStoreError
 
     class DownStore(FakeVectorStore):
         def client(self, **kwargs):
@@ -291,7 +290,7 @@ def test_audit_records_every_call(vector_server) -> None:
 
 def test_metrics_count_denied_and_errors(vector_server, monkeypatch) -> None:
     """The shared SDK must expose what operators need on /metrics."""
-    from rag_mcp.sdk import metrics
+    from rag_store.sdk import metrics
 
     server, _, _ = vector_server
     query = validation.encode_vector([0.1, 0.2, 0.3])

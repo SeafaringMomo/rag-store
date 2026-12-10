@@ -1,11 +1,12 @@
-# rag-mcp 网关接口文档 / Gateway Interface
+# rag-store 网关接口文档 / Gateway Interface
 
-面向**外部团队**：你的 RAG 应用可以用 MCP 或纯 HTTP + JSON 接入本服务，
-不需要依赖 SimpleRAG 的任何代码。两种surface 共享同一套存储实现、同一套
-鉴权、同一套审计，行为一致。
+面向**外部团队**：RAG 应用与三个后端实体（Milvus 向量、MinIO 对象、Neo4j
+图谱）之间的网关。主协议是 **REST/JSON**，`/mcp/*` 是给 MCP 原生客户端的
+兼容适配层。所有接口共享同一套存储实现、鉴权与审计，行为一致。
 
-- 版本：`0.1.0`（响应体 `version` 字段与之一致）
-- 基址：`MCP_PUBLIC_URL`，未设置时为 `http://<MCP_GATEWAY_HOST>:<MCP_GATEWAY_PORT>`
+- 版本：`0.2.0`（响应体 `version` 字段与之一致）
+- 基址：`RAG_STORE_PUBLIC_URL`，未设置时为
+  `http://<RAG_STORE_GATEWAY_HOST>:<RAG_STORE_GATEWAY_PORT>`
 - 机器可读描述：`GET /v1/openapi.json`（需 `rag:read`）
 
 ---
@@ -14,12 +15,15 @@
 
 | 你的情况 | 用 |
 | --- | --- |
-| 你的框架支持 MCP（Claude Desktop、MCP Inspector、官方 SDK） | MCP：`/mcp/vector`、`/mcp/object` |
-| 你只有一个 HTTP 客户端（requests / httpx / fetch / Go / Java） | REST：`/v1/...` |
+| RAG 应用、后端服务或任何程序化调用 | **REST：`/v1/...`**（默认且推荐） |
+| 框架原生支持 MCP（Claude Desktop、MCP Inspector、官方 SDK） | MCP：`/mcp/vector`、`/mcp/object`、`/mcp/graph` |
 | 你想先看有哪些字段 | `GET /v1/openapi.json` |
 
-两者返回的数据模型相同。REST 只是同一个 `VectorStore` / `ObjectStore` 的
-HTTP 门面，不经过 JSON-RPC，因此不存在"两个实现漂移"的问题。
+两者返回的数据模型相同，且都由同一批 `VectorStore` / `ObjectStore` /
+`GraphStore` 方法实现，因此不存在"两个实现漂移"的问题。
+
+**MCP 默认关闭**（`RAG_STORE_MCP_ENABLED=false`）：它会给网关引入会话状态，
+而一个存储网关需要无状态、可水平复制。生产部署请用 REST。
 
 ---
 
@@ -31,11 +35,11 @@ HTTP 门面，不经过 JSON-RPC，因此不存在"两个实现漂移"的问题�
 Authorization: Bearer <access_token>
 ```
 
-**两种模式**（由部署方设置 `MCP_AUTH_MODE`）：
+**两种模式**（由部署方设置 `RAG_STORE_AUTH_MODE`）：
 
 | 模式 | 适用 | 如何拿 token |
 | --- | --- | --- |
-| `dev` | 内网联调 | 直接用部署方给你的 `MCP_DEV_TOKEN`，拥有全部 scope |
+| `dev` | 内网联调 | 直接用部署方给你的 `RAG_STORE_DEV_TOKEN`，拥有全部 scope |
 | `oauth` | 生产 | 走 OAuth 2.1 授权码 + PKCE，见下节 |
 
 ### scope
@@ -79,7 +83,7 @@ GET  /authorize?response_type=code&client_id=...&redirect_uri=...
      &code_challenge=...&code_challenge_method=S256&scope=rag:read+rag:write
 ```
 
-浏览器打开后显示本地确认页，运维输入 `MCP_ADMIN_PASSWORD` 批准，
+浏览器打开后显示本地确认页，运维输入 `RAG_STORE_ADMIN_PASSWORD` 批准，
 重定向回 `redirect_uri?code=...&state=...`。
 
 ```
@@ -123,18 +127,22 @@ GET /v1/health          # rag:read
 ```json
 {
   "status": "connected",
-  "gateway": "rag-mcp",
-  "version": "0.1.0",
+  "gateway": "rag-store",
+  "version": "0.2.0",
   "auth_mode": "oauth",
-  "rest_base": "https://rag-mcp.example.com/v1",
+  "rest_base": "https://rag-store.example.com/v1",
   "vector": { "status": "connected", "uri": "http://milvus:19530",
               "database": "default", "collections": ["docs"], "error": null },
   "object": { "status": "connected", "endpoint": "minio:9000",
-              "bucket": "documents", "buckets": ["documents"], "error": null }
+              "bucket": "documents", "buckets": ["documents"], "error": null },
+  "graph": { "status": "connected", "uri": "bolt://neo4j:7687",
+             "database": "neo4j", "workspace": "base",
+             "node_count": 120, "edge_count": 340, "error": null }
 }
 ```
 
-整体 `status` 只有在两个存储都连通时才是 `connected`。
+整体 `status` 只有在三个后端都连通时才是 `connected`；单个后端不可达时
+仍返回 `200`，在对应字段里给出 `error`，运维据此定位是哪一个。
 
 ### 4.2 集合
 
@@ -254,6 +262,24 @@ POST /v1/vector/chunks/search      # rag:read
 - `page` / `section` 解析不到时为 `null`，不会报错。
 - `filter` 是 Milvus 布尔表达式，**只允许**过滤，不承担鉴权职责。
 
+### 4.4b 补写溯源（不重新向量化）
+
+```
+POST /v1/vector/collections/{collection}/chunks/backfill      # rag:write
+```
+
+为已存在的片段补 `title` / `url` / `page` / `section`，避免为了补元数据而
+重新 embedding：
+
+```json
+{ "document_id": "d1",
+  "items": [ { "chunk_id": "d1-0", "page": 3, "section": "概览" } ] }
+```
+
+```json
+{ "collection": "docs", "requested": 1, "updated": 1 }
+```
+
 ### 4.5 读回与删除片段
 
 ```
@@ -280,10 +306,13 @@ DELETE /v1/vector/collections/{collection}/documents/{document_id}          # ra
 | 方法 | 路径 | scope | 说明 |
 | --- | --- | --- | --- |
 | `GET` | `/v1/objects?prefix=&bucket=&limit=` | `rag:read` | 递归列举 |
+| `DELETE` | `/v1/objects?prefix=&bucket=&limit=` | `rag:write` | 按前缀批量删除 |
+| `POST` | `/v1/objects/buckets` | `rag:write` | 确保 bucket 存在（幂等） |
 | `PUT` | `/v1/objects/{key}` | `rag:write` | base64 请求体 |
 | `GET` | `/v1/objects/{key}?bucket=` | `rag:read` | base64 响应体 |
 | `HEAD` | `/v1/objects/{key}?bucket=` | `rag:read` | 大小 / ETag / 类型（无响应体） |
 | `DELETE` | `/v1/objects/{key}?bucket=` | `rag:write` | 删除单个对象 |
+| `POST` | `/v1/objects/{key}/presign` | `rag:write` | 签发 GET / PUT 临时 URL |
 
 `key` 可含 `/`。写入：
 
@@ -304,20 +333,113 @@ PUT /v1/objects/documents/d1/a.md
   "data": "<base64>", "truncated": false }
 ```
 
-**内联上限**：`GET` 只返回不超过 `MCP_MAX_INLINE_KB`（默认 1024）的对象；
-超过时返回 `422`，请改用 MCP 的 `presign_get` 或直接读取 `url`。
+**内联上限**：`GET` 只返回不超过 `RAG_STORE_MAX_INLINE_KB`（默认 1024）的对象；
+超过时返回 `422`，改用 `/presign` 拿临时 URL 直连 MinIO，字节不经过网关。
+
+签发临时 URL（`method` 为 `PUT` 时要求 `rag:write`）：
+
+```json
+POST /v1/objects/documents/d1/a.pdf/presign
+{ "method": "GET", "expires_in": 900 }
+```
+
+```json
+{ "bucket": "documents", "key": "documents/d1/a.pdf",
+  "url": "http://minio:9000/...", "method": "GET", "expires_in": 900 }
+```
+
+`expires_in` 范围 60–604800 秒，缺省用 `RAG_STORE_PRESIGN_TTL`。
+
+按前缀删除（转换产物清理；`limit` 上限 5000）：
+
+```
+DELETE /v1/objects?prefix=conversions/d1/&limit=1000
+```
+
+```json
+{ "bucket": "documents", "removed": 3, "keys": ["conversions/d1/a.md", "..."] }
+```
 
 **key 规则**：必须匹配 `[A-Za-z0-9][A-Za-z0-9._/-]*`，且不允许 `.` / `..`
 路径段（`422`）。
 
+### 4.7 知识图谱（Neo4j）
+
+图模型沿用 LightRAG 的 schema，网关不引入第二套：节点以 `entity_id` 为唯一
+键、带 workspace 标签；关系类型固定为 `:DIRECTED`，属性为 `description` /
+`keywords` / `weight` / `source_id`。节点和边上的其它属性原样保留在 `extra`，
+读写不会丢字段。
+
+| 方法 | 路径 | scope | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/v1/graph/health` | `rag:read` | 连通性与本 workspace 的节点/边计数 |
+| `GET` | `/v1/graph/nodes?entity_type=&cursor=&limit=` | `rag:read` | 按 `entity_id` 排序分页 |
+| `POST` | `/v1/graph/nodes` | `rag:write` | 批量 merge 节点 |
+| `GET` | `/v1/graph/nodes/{entity_id}` | `rag:read` | 单个实体；不存在返回 `404` |
+| `DELETE` | `/v1/graph/nodes/{entity_id}` | `rag:write` | 删除实体及其所有边 |
+| `GET` | `/v1/graph/nodes/{entity_id}/neighbors` | `rag:read` | 邻接关系及方向 |
+| `GET` | `/v1/graph/nodes/{entity_id}/subgraph` | `rag:read` | N 跳子图（节点 + 边） |
+| `GET` | `/v1/graph/edges?cursor=&limit=` | `rag:read` | 边分页 |
+| `POST` | `/v1/graph/edges` | `rag:write` | 批量 merge 关系 |
+| `GET` | `/v1/graph/search?q=&limit=` | `rag:read` | `entity_id` / `description` 子串匹配 |
+
+写入节点（幂等 merge；`extra` 里的自定义属性原样写入）：
+
+```json
+POST /v1/graph/nodes
+{ "nodes": [
+  { "entity_id": "阿里巴巴", "entity_type": "organization",
+    "description": "中国电商与云计算公司", "source_id": "d1-0",
+    "extra": { "confidence": 0.9 } }
+] }
+```
+
+```json
+{ "workspace": "base", "nodes_written": 1, "edges_written": 0 }
+```
+
+写入关系（两端必须已存在；不存在的一端不会凭空创建）：
+
+```json
+POST /v1/graph/edges
+{ "edges": [ { "source": "阿里巴巴", "target": "杭州",
+               "description": "总部位于", "keywords": "总部,所在地",
+               "weight": 1.0, "source_id": "d1-0" } ] }
+```
+
+查询子图：
+
+```json
+{ "workspace": "base", "entity_id": "阿里巴巴", "depth": 1,
+  "nodes": [ { "entity_id": "阿里巴巴", "labels": ["base"],
+               "entity_type": "organization", "description": "...",
+               "extra": {} } ],
+  "edges": [ { "source": "阿里巴巴", "target": "杭州",
+               "weight": 1.0, "description": "总部位于", "extra": {} } ],
+  "truncated": false }
+```
+
+- `depth`：1–3，默认 1。受限是因为变长 Cypher 的展开量随深度快速增长。
+- `limit`：列举默认 100，上限 1000；`subgraph` 默认 200、上限 1000。
+- 分页用游标，不是 `offset`：`next_cursor` 非空时原样回传来取下一页。
+- **workspace 隔离**：`RAG_STORE_NEO4J_WORKSPACE`（或 `KB_NEO4J_WORKSPACE`）
+  决定节点标签，留空即 LightRAG 的默认 `"base"`。这个值**必须与查询端一致**，
+  否则网关读写的是一张应用永远看不到的图。
+
 ---
 
-## 5. MCP 接口
+## 5. MCP 接口（兼容适配层）
 
 ```
 POST /mcp/vector        # 9 个工具
 POST /mcp/object        # 10 个工具
+POST /mcp/graph         # 11 个工具
 ```
+
+**默认不启用**。设置 `RAG_STORE_MCP_ENABLED=true` 后才会挂载这三个入口；
+关闭时这些路径返回 `404`，网关只提供 `/v1`，进程里也没有 Streamable HTTP
+的会话管理器。它存在的意义是让 MCP 原生客户端能连，不是给 RAG 应用做
+服务间调用。
 
 传输：Streamable HTTP（MCP 2.3）。路径有无结尾 `/` 都可以（网关内部改写，
 不会返回 307，因为 MCP 客户端不跟随重定向）。
@@ -353,6 +475,22 @@ POST /mcp/object        # 10 个工具
 | `object_remove_prefix` | write | `prefix` | `bucket`, `limit` |
 | `presign_put` | write | `key` | `bucket`, `expires_in` |
 
+**graph**
+
+| 工具 | scope | 必填参数 | 可选参数 |
+| --- | --- | --- | --- |
+| `health` | read | — | — |
+| `graph_node_get` | read | `entity_id` | — |
+| `graph_nodes_list` | read | — | `entity_type`, `limit`, `cursor` |
+| `graph_edges_list` | read | — | `limit`, `cursor` |
+| `graph_neighbors` | read | `entity_id` | `limit` |
+| `graph_subgraph` | read | `entity_id` | `depth`, `limit` |
+| `graph_search` | read | `query` | `limit` |
+| `graph_nodes_upsert` | write | `nodes` | — |
+| `graph_edges_upsert` | write | `edges` | — |
+| `graph_node_delete` | write | `entity_id` | — |
+| `graph_edge_delete` | write | `source`, `target` | — |
+
 完整的参数 JSON Schema 由 MCP 的 `tools/list` 返回；模型与 REST 的
 `/v1/openapi.json` 是同一批 pydantic 定义。
 
@@ -379,9 +517,11 @@ POST /mcp/object        # 10 个工具
 
 ## 6. 与 MCP 的对应关系
 
+每个 REST 路由都有对应的 MCP 工具（启用时），且调用同一个 store 方法：
+
 | REST | MCP 工具 |
 | --- | --- |
-| `GET /v1/health` | 两个服务的 `health` 合并 |
+| `GET /v1/health` | 三个服务的 `health` 合并 |
 | `GET /v1/vector/collections` | `collections_list` |
 | `POST /v1/vector/collections` | `collection_ensure` |
 | `GET /v1/vector/collections/{c}` | `collection_describe` |
@@ -389,14 +529,29 @@ POST /mcp/object        # 10 个工具
 | `GET .../documents/{d}/chunks` | `chunks_list` |
 | `PUT .../documents/{d}/chunks` | `chunks_upsert` |
 | `DELETE .../documents/{d}` | `chunks_delete` |
+| `POST .../collections/{c}/chunks/backfill` | `chunks_backfill_meta` |
 | `GET /v1/objects` | `object_list` |
+| `DELETE /v1/objects?prefix=` | `object_remove_prefix` |
+| `POST /v1/objects/buckets` | `bucket_ensure` |
 | `PUT /v1/objects/{key}` | `object_put` |
 | `GET /v1/objects/{key}` | `object_get` |
 | `HEAD /v1/objects/{key}` | `object_stat` |
 | `DELETE /v1/objects/{key}` | `object_remove` |
+| `POST /v1/objects/{key}/presign` | `presign_get` / `presign_put` |
+| `GET /v1/graph/health` | `health`（graph 服务） |
+| `GET /v1/graph/nodes` | `graph_nodes_list` |
+| `POST /v1/graph/nodes` | `graph_nodes_upsert` |
+| `GET /v1/graph/nodes/{id}` | `graph_node_get` |
+| `DELETE /v1/graph/nodes/{id}` | `graph_node_delete` |
+| `GET /v1/graph/nodes/{id}/neighbors` | `graph_neighbors` |
+| `GET /v1/graph/nodes/{id}/subgraph` | `graph_subgraph` |
+| `GET /v1/graph/edges` | `graph_edges_list` |
+| `POST /v1/graph/edges` | `graph_edges_upsert` |
+| `GET /v1/graph/search` | `graph_search` |
 
-REST 没有对应的：`presign_get` / `presign_put`（走 MCP 或直接用 `url`）、
-`chunks_backfill_meta`（走 MCP）、`bucket_ensure` / `object_remove_prefix`（走 MCP）。
+`graph_edge_delete` 与 `chunks_backfill_meta` 之外没有缺口：REST 是完整的，
+MCP 是它的适配层。`tests/test_mcp_rest.py::test_interface_document_lists_every_route`
+保证新增路由必须同步写进本文档。
 
 ---
 
@@ -417,13 +572,21 @@ REST 没有对应的：`presign_get` / `presign_put`（走 MCP 或直接用 `url
 
 | 变量 | 含义 |
 | --- | --- |
-| `MCP_PUBLIC_URL` | 对外基址，OAuth issuer 与 `/v1` 的 `rest_base` 都用它 |
-| `MCP_AUTH_MODE` | `dev` / `oauth` |
-| `MCP_DEV_TOKEN` | dev 模式下的 token |
-| `MCP_ADMIN_PASSWORD` | oauth 模式确认页密码；留空则禁止签发 token |
-| `MCP_REST_ENABLED` | 是否暴露 `/v1`（默认 `true`） |
+| `RAG_STORE_PUBLIC_URL` | 对外基址，OAuth issuer 与 `/v1` 的 `rest_base` 都用它 |
+| `RAG_STORE_AUTH_MODE` | `dev` / `oauth` |
+| `RAG_STORE_DEV_TOKEN` | dev 模式下的 token |
+| `RAG_STORE_ADMIN_PASSWORD` | oauth 模式确认页密码；留空则禁止签发 token |
+| `RAG_STORE_REST_ENABLED` | 是否暴露 `/v1`（默认 `true`） |
+| `RAG_STORE_MCP_ENABLED` | 是否挂载 `/mcp/*`（默认 `false`） |
+| `RAG_STORE_ALLOW_PUBLIC_BIND` | 允许绑定非回环地址（默认 `false`）；开启时强制 `oauth` + 非空管理员密码 |
 | `MILVUS_URI` / `MILVUS_TOKEN` / `MILVUS_DATABASE` | 向量库。注意库名会被归一化：非字母数字字符转成 `_`，`apptest-database` → `apptest_database` |
 | `MINIO_ENDPOINT` / `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` / `MINIO_BUCKET` | 对象库 |
-| `MCP_AUDIT_DATABASE` | 审计与 OAuth token 的 SQLite 路径 |
+| `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` / `NEO4J_DATABASE` | 图库 |
+| `KB_NEO4J_WORKSPACE` / `NEO4J_WORKSPACE` | 节点标签，必须与查询端一致；留空为 `base` |
+| `NEO4J_BATCH_SIZE` | 批量写的事务大小（默认 1000） |
+| `RAG_STORE_AUDIT_DATABASE` | 审计与 OAuth token 的 SQLite 路径；容器里应挂卷 |
+| `RAG_STORE_HOME` | `.env` 与相对路径的根目录；容器里应显式设置 |
 
-网关默认只绑回环地址；对外服务必须置于 TLS 反代之后。
+网关默认只绑回环地址。容器内绑定 `0.0.0.0` 需要
+`RAG_STORE_ALLOW_PUBLIC_BIND=true`，且必须满足 `oauth` + 非空管理员密码，
+并由前置 TLS 反向代理终结加密。

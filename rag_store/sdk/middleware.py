@@ -23,9 +23,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.auth.provider import AccessToken
 from mcp.shared.exceptions import MCPError
 
-from rag_mcp.sdk import metrics
-from rag_mcp.sdk.audit import AuditLog
-from rag_mcp.sdk.auth import ERROR_UNAUTHORIZED, Caller, caller_from_token
+from rag_store.sdk import metrics
+from rag_store.sdk.audit import AuditLog
+from rag_store.sdk.auth import ERROR_UNAUTHORIZED, Caller, caller_from_token
 
 logger = logging.getLogger(__name__)
 
