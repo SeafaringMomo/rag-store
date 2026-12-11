@@ -1,217 +1,178 @@
-# Workbench ↔ Store 对接问题记录
+# Workbench ↔ Store 对接问题记录（第二轮）
 
 > 本文由 rag-workbench 侧维护，只记录问题与证据，不修改 rag-store 代码。
-> 记录时间：2026-12-11。环境：rag-store `127.0.0.1:1578`，`dev` 认证，
+> 第一轮记录的回应见 `RAG-STORE-CHANGES.md`（`174c99a`、`5350537`），本轮在其之上复核。
+> 复核时间：2026-12-11。环境：rag-store `127.0.0.1:1578`，`dev` 认证，
 > 后端 `10.63.59.6` 上的 Milvus / MinIO / Neo4j（均健康）。
-> 复现方式全部经过实机验证（MCP 与 REST 两条路径）。
+> 所有结论都经过实机验证，MCP 与 REST 两条路径分别测过。
 
-## 结论摘要
+## 第一轮问题的复核结果
+
+| 编号 | 结论 | 证据 |
+|---|---|---|
+| B1 对象 key 白名单 | **已修复** | `documents/d1/报告 (1).pdf`、`my report #2 (final).pdf` 经 MCP 与 REST 均写入成功，MinIO 里是原名 |
+| B2 REST `PUT ?bucket=` | **已修复** | OpenAPI 五个对象路由都带 `bucket` 参数；`PUT …?bucket=apptest-bucket-lightrag` 写入该 bucket |
+| B3 超内联上限 | **已修复** | REST 返回 `413 payload_too_large` + `detail.presign_endpoint`；MCP 报错文本保留 `presign_get` 字样 |
+| B4 401 错误体 | **已修复** | `{"error":"invalid_token","message":"Authentication required","detail":null}`，`WWW-Authenticate` 不变 |
+| B5 MCP 服务名 | **已修复** | `initialize` 返回 `rag-store-vector` / `rag-store-object` / `rag-store-graph` |
+| B6 `chunks_list` metadata | **已修复** | `chunks_list` 与 `search` 回读同构（`doc_name`、`section`、`chunk_index`、`embedding_model`、`collection`、`extra`） |
+| B7 `collection_drop` | **已确认可用** | MCP `collection_drop` 与 `DELETE /v1/vector/collections/{c}` 均可用，不存在返回 404 |
+| B8 未知 `/v1/*` 404 | **已修复** | 返回 `application/json` 的 `ErrorBody` |
+
+写操作不再自动建 bucket（`5350537`）这一条，workbench 侧已按建议补齐：
+`clients/object_store.py` 在每次写入前 `bucket_ensure`，不做进程内缓存（bucket 在两次
+写入之间被删时，缓存会让后续写入永久 404）。超过内联上限的 pre-sign 路径同样生效。
+
+---
+
+## 新发现
 
 | 编号 | 严重度 | 位置 | 一句话 |
 |---|---|---|---|
-| B1 | **高** | object（MCP & REST） | 对象 key 白名单拒绝中文、空格、括号等真实文件名，上传即失败 |
-| B2 | 中 | object REST 写入 | `PUT /v1/objects/{key}?bucket=…` 静默丢弃 bucket，写进默认 bucket（MCP 路径正常） |
-| B3 | 中 | object `object_get` | 超过内联上限时错误文本只提到 `presign_get`（MCP），REST 客户端无对应的 presign 响应，需要客户端自行拼 URL |
-| B4 | 低 | REST 认证 | 401 的 body 是 OAuth 风格的 `{error, error_description}`，其余 `/v1` 错误是 `{error, message, detail}`；客户端要写两套解析 |
-| B5 | 低 | 文档 / 命名 | MCP server 仍名为 `simplerag-vector` / `SimpleRAG vector store`，与已改名的 `rag-workbench` 不一致（已实测 `initialize` 响应） |
-| B6 | 低 | vector `chunks_list` | `metadata.doc_name` / `metadata.collection` 在回读时为空，只有 `search` 返回完整 metadata |
-| B7 | 低 | vector 能力缺口 | 只有 `collection_ensure`，没有 `collection_drop`/`delete`；测试与清理只能旁路走 `pymilvus` |
-| B8 | 低 | REST 404 | `/v1` 下未知路径返回 `text/plain` 的 `Not Found`，不是 `ErrorBody` JSON（已实测 `content-type: text/plain`） |
+| C1 | **高** | object key | 单段 255 字节上限未校验、未文档化；超长 key 的读路径返回 422 而非 404 |
+| C2 | **高** | 文档 / MCP | 回复里的 `quote(filename)` 只适用 REST；MCP 会原样存储百分号编码 |
+| C3 | 中 | object 删除 | 单对象删除的 `removed` 恒为 1，从未存在也报删了 1 个 |
+| C4 | 中 | object 路由 | `DELETE /v1/objects/buckets/<name>` 被当成删 key `buckets/<name>` |
+| C5 | 低 | bucket 创建 | `POST /v1/objects/buckets?bucket=` 静默忽略查询参数 |
+| C6 | **高** | `/metrics` | `metrics.CONTENT_TYPE` 未定义，`GET /metrics` 恒定 500 |
 
----
+### C1（高）对象 key 的**单段 255 字节**上限既没校验也没写进文档
 
-## B1（高）对象 key 白名单过窄，真实文件名无法上传
+**现象**：网关按 S3 规则校验整个 key ≤1024 字符，但 MinIO 还有一条更窄的限制：
+**任一路径段（以 `/` 分隔）的 UTF-8 字节数 ≤255**。网关没有检查它，于是
 
-**位置**：`rag_store/sdk/validation.py`
+```
+put  probe/<255 字节>       -> 200
+put  probe/<256 字节>       -> MinIO put failed: XMinioInvalidObjectName,
+                               "Object name contains unsupported characters."
+```
+
+`1024` 与 `255` 之间这个区间，`docs/API.md` 只提到 1024，客户端会以为什么 key 都行。
+workbench 已经自己按 255 字节裁剪并保留扩展名（`core/object_keys.py`），不影响使用，
+但这是**契约缺口**：任何其它客户端都会踩到。
+
+**更麻烦的是错误语义**（同一个根因）：
+
+| 请求 | 现在 | 应该 |
+|---|---|---|
+| `PUT` 单段 >255 字节 | `422 invalid_request`，message 是 `MinIO put failed … XMinioInvalidObjectName` | `422` + 说明是**长度**超限（文案写的是 "unsupported characters"，与长度无关） |
+| `GET`/`HEAD`/`stat` 单段 >255 字节（对象**不存在**） | `422 invalid_request`，`MinIO get failed … BadRequest` | `404 not_found`——上层无法从 `422` 判断"该对象不存在"，只能当成请求写错了 |
+
+**建议**：在 `sdk/validation.py` 的 key 规则里加一条"每段 ≤255 字节"，文档同步。
+这样上表的三种情况都变成请求校验失败（`422`）或正常成功，`get` 不会再落到
+MinIO 的 `BadRequest`。
+
+### C2（高）`quote(filename)` 的建议对 MCP 客户端是**错的**
+
+`RAG-STORE-CHANGES.md` 写：
 
 ```python
-OBJECT_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,1023}$")
+key = f"documents/{doc_id}/{quote(filename, safe='/')}"
 ```
 
-**现象**：workbench 的对象 key 形如 `documents/<doc_id>/<原始文件名>`
-（`services/documents.py`、`services/conversions.py`），文件名直接取
-`os.path.basename(filename)`，未做转义。中文名、空格、括号、`#`、`&` 等全部被
-网关拒绝，导致**中文文件名的文档无法入库**。
-
-实测（MCP `object_put`）：
+这条只对 **REST** 成立。MCP 把 key 当普通字符串参数，不做任何 URL 解码，所以
+百分号编码会被**原样存储**：
 
 ```
-OK    documents/abc123/report.pdf                 -> 200
-FAIL  documents/abc123/报告.pdf                   -> object key has invalid characters
-FAIL  documents/abc123/my report.pdf              -> object key has invalid characters
-FAIL  documents/abc123/report(v2).pdf             -> object key has invalid characters
+MCP object_put  probe/中文 (v2) #1.txt
+             -> MinIO: probe/中文 (v2) #1.txt
+MCP object_put  probe/%E4%B8%AD%E6%96%87 (v2) %231.txt
+             -> MinIO: probe/%E4%B8%AD%E6%96%87 (v2) %231.txt   ← 字面量
 ```
 
-**为什么是网关的问题而不是客户端的问题**：S3/MinIO 的 key 本身允许
-UTF-8、空格和任意可见字符（只有 `/` 表示层级，`..` 需要防穿越）。网关是在
-S3 之上额外加了一层比 S3 更严的规则。即使 workbench 改为对文件名做百分号编码，
-REST 使用者（任何第三方团队）也会撞上同一个限制，且编码后下载文件名不再等于
-原文件名，`Content-Disposition` 无法还原。
+两者都能读回（读的时候也按字面量匹配），所以不会报错，但对象名已经和用户上传的
+文件名无关；`Content-Disposition` 也只能还原出编码串。
 
-**实测补充（2026-12-11 10:00）**：百分号编码也不可行——`%` 不在
-`[A-Za-z0-9._/-]` 里，`documents/<id>/%E6%8A%A5...md` 同样被拒。workbench
-因此暂时改用 base64url（`u_` 前缀）编码文件名；这是**临时规避**，key 可读性
-明显变差（MinIO 控制台里看到的是 `u_5rWL6K-V...`），应当由网关放宽规则后改回
-原文件名或百分号编码。如果网关决定保留严格白名单，请至少把“哪些字符合法”写进
-`docs/API.md`，并把上限（当前 1024）也写上。
+**根因**：REST 走 Starlette 的路径参数，`%XX` 在进入 handler 前就被解码；MCP 没有
+这一步。**同一个 key 在两条路径上的写法不同。**
 
-**建议**：放宽 `OBJECT_KEY_PATTERN` 到“非空、无控制字符、无 `..` 路径段、
-长度 ≤ 1024、不以 `/` 开头”，即：
+workbench 的处理：key 一律用**原文件名**（MCP 路径），REST 侧只用 MCP，不涉及编码。
 
-```python
-forbidden = set("\x00\x01…\x1f")
-if not key or len(key) > 1024 or key.startswith("/"):
-    raise ValidationFailure(...)
-if any(part in (".", "..") for part in key.split("/")):
-    raise ValidationFailure(...)
-if any(ch in forbidden for ch in key):
-    raise ValidationFailure(...)
-```
+**建议**：`docs/API.md` 4.3 节把"客户端仍需百分号编码"限定为 REST；MCP 段落明确
+"MCP 的 `key` 是字面量，不要编码"。否则按回复里的示例改代码的 MCP 客户端会把
+`%E6%8A%A5` 存进 MinIO。
 
-如果出于日志/审计安全希望保守一些，至少应允许所有非 ASCII 可打印字符与空格，
-并把规则写进 `docs/API.md`；现在文档只说“invalid characters”，客户端无从预判。
-
-**临时规避（workbench 侧，未实施）**：在拼 key 时对文件名做
-`quote(filename, safe="")`，但这会改变对象名与下载文件名，只作为兜底。
-
----
-
-## B2（中）REST `PUT /v1/objects/{key}` 丢弃 `?bucket=`
-
-**位置**：`rag_store/rest/__init__.py` 的 `put_object`
-
-```python
-async def put_object(request, c, caller) -> Response:
-    key = validation.object_key(request.path_params["key"])
-    ...
-    payload = c.objects.put_object(data, key, body.content_type)   # ← 没有 bucket
-```
-
-**现象**：REST 侧的 `GET` / `HEAD` / `DELETE` / `LIST` / `presign` 都读取
-`request.query_params.get("bucket")`，唯独 `PUT` 没有。实测：
+### C3（中）单对象删除的 `removed` 恒为 1
 
 ```
-PUT /v1/objects/probe/rest-bucket.txt?bucket=test-bucket   -> 200
-响应: {"bucket":"apptest-bucket", "key":"probe/rest-bucket.txt", ...}
+DELETE /v1/objects/probe/ghost.txt   -> 200 {"removed":1,"keys":["probe/ghost.txt"]}
+DELETE /v1/objects/probe/ghost.txt   -> 200 {"removed":1,"keys":["probe/ghost.txt"]}
 ```
 
-写入落在默认 bucket，请求的 bucket 被静默忽略。
+对象从未存在，`removed` 却恒为 `1`。S3 的 DELETE 本身是幂等的（不报错是对的），
+但 `removed` 这个字段声称"删掉了 1 个"，调用方无法据它判断是否真的有过东西。
+`remove_prefix` 的行为是对的（按实际列举数量计），单对象删除了不一致。
 
-**MCP 路径不受影响**（已实测）：`object_put` 的 `bucket` 参数会传到
-`store.put_object(..., bucket)`，写入 `apptest-bucket-lightrag` 后从该 bucket
-可读回、从默认 bucket 读不到。
+**建议**：`removed` 改成 `0/1`（先 `stat_object`，或把 `remove_object` 的返回值改成
+`false`），或者干脆去掉 `removed`，只回 `{bucket, key}`。
 
-**影响**：只影响 REST 客户端。workbench 目前走 MCP，因此**不触发**；但
-`docs/API.md` 与 OpenAPI 都没说明 `PUT` 不认 `bucket`，第三方按其他方法的
-惯例传参就会写错位置，且响应体里的 `bucket` 字段会让调用方误以为成功。
-
-**建议**：读取 `?bucket=` 并传入，与其他方法一致；或显式从 OpenAPI 去掉该
-参数的可能（目前 OpenAPI 里 `PUT /v1/objects/{key}` 的 parameters 只有
-`key`，但所有对象的 GET/HEAD/DELETE 也没有列 `bucket`——文档与实现两处不一致）。
-补一条契约测试：写非默认 bucket 后用同 bucket 读回。
-
----
-
-## B3（中）超过内联上限时，REST 客户端拿不到预签名地址
-
-**位置**：`rag_store/object/service.py` `get_object`
-
-**现象**：`object_get` 超过 `RAG_STORE_MAX_INLINE_KB` 时抛错，MCP 文案是
-`"use presign_get for large objects"`，workbench 的 MCP 客户端据此改为调用
-`presign_get`。但 REST 侧：
+### C4（中）`DELETE /v1/objects/buckets/<name>` 被当成 key 删除
 
 ```
-GET /v1/objects/{key}   → 422 invalid_request（detail 里含同样的提示）
+DELETE /v1/objects/buckets/apptest-bucket
+-> 200 {"removed":1,"keys":["buckets/apptest-bucket"]}
 ```
 
-REST 客户端（任何非 MCP 团队）没有等价的可发现路径：`/v1` 的 presign 路由是
-`POST /v1/objects/{key}/presign`，文档里没有说明“超出内联上限应改走它”。
-另外响应不是 413 / 302，而是 422，语义上把“对象太大”归为客户端参数错误。
+路径 `/v1/objects/{key}` 的 `{key}` 匹配 `buckets/apptest-bucket`，于是这次删除被
+解释成"删掉 key 为 `buckets/apptest-bucket` 的对象"。bucket 本身没删（确实也没有删
+bucket 的接口），但请求**静默地做了一件别的事**——调用方以为删了 bucket，实际删了
+一个碰巧同名的 key。
 
-**建议**：错误里给出具体的 REST 路径（或直接返回 `302 Location` 到预签名 URL，
-更符合“大对象不经过网关”的设计）；至少把错误码与建议写进 `docs/API.md`。
+**建议**：要么加 `DELETE /v1/objects/buckets/{bucket}`，要么让 `/v1/objects/buckets`
+这条前缀不落进 `{key}` 路由（返回 `405` / `404 not_found` 并说明"不支持删除 bucket"）。
+静默误删比明确报错糟。
 
----
-
-## B4（低）401 错误体与其余错误体不一致
-
-**位置**：`rag_store/sdk/auth.py` 与 `rag_store/rest/__init__.py`
-
-实测：
+### C5（低）`POST /v1/objects/buckets?bucket=` 静默忽略查询参数
 
 ```
-无 token:  401 {"error": "invalid_token", "error_description": "Authentication required"}
-参数错误:  422 {"error": "invalid_request", "message": "...", "detail": null}
+POST /v1/objects/buckets?bucket=query-only-bucket
+-> {"bucket":"apptest-bucket","created":false}
 ```
 
-前者是 OAuth 2.0 的 `error_description`，后者是网关自己的 `ErrorBody`。workbench
-目前只认后者（`clients/gateway.py` 的错误分类依赖 `is_error` 与文本），REST
-客户端需要写两套分支。建议统一为 `ErrorBody`，或至少在 `docs/API.md` 注明
-401 例外。
+响应永远回显默认 bucket：`?bucket=` 既不生效也不报错。其它五个对象路由都用
+`?bucket=`，只有这条用 body，形状不一致。与你们"手误的 `?bucket=` 不该静默生效"的
+立场一致，那至少应在 `?bucket=` 与 body 不一致时拒绝（`422`），而不是忽略。
 
----
+**建议**：`?bucket=` 与 body 同时出现且不同时返回 `422`；或者文档里明确"此路由只认
+body"。
 
-## B5（低）MCP 服务名仍是 `simplerag-*`
+### C6（高）`GET /metrics` 返回 500：`metrics.CONTENT_TYPE` 未定义
 
-`rag_store/vector/server.py`、`object/server.py`、`graph/server.py` 中
-`MCPServer(name="simplerag-vector", title="SimpleRAG vector store", ...)`
-（object/graph 同理）。MCP 客户端在 `initialize` 响应里会看到这个名字，与
-`rag-workbench` 的品牌不一致，也让日志里出现两个项目名。建议改为
-`rag-workbench-vector` 等；这是纯展示字段，不影响协议。
-
----
-
-## B6（低）`chunks_list` 回读的 metadata 不完整
-
-实测同一文档：
+**现象**：任何无鉴权请求都得到 500，Prometheus 抓不到任何指标。
 
 ```
-search      → metadata: {doc_name: "probe.txt", section: "A", embedding_model: "bge-m3", collection: "wb_probe_…"}
-chunks_list → metadata: {doc_name: "",        section: "A", embedding_model: "bge-m3", collection: ""}
-```
-
-`title` 在 `chunks_list` 里也是 `""`，而 `search` 里是 `probe.txt`。疑似
-`vector/service.py` 的 `document_chunks` 只读取了 `metadata` 中的部分字段
-（或 Milvus 列里 `doc_name`/`title` 以 JSON 形式存在 `metadata.extra`）。
-workbench 的 provenance 回填（`documents.py:_carry_provenance`）只用
-`content` 匹配，因此**当前不受影响**；但任何想用 `chunks_list` 重建索引的调用方
-会丢失标题。建议让 `document_chunks` 补齐 `title`、`metadata.doc_name`、
-`metadata.collection`，与 `search` 返回同构。
-
----
-
-## B7（低）vector 面缺少删除 collection 的能力
-
-`/v1` 与 MCP 都只有 `collection_ensure`；清理测试 collection 只能绕过网关用
-`pymilvus`（本次联调即如此，留下了 `wb_probe_<ts>` 测试 collection）。建议增加
-`collection_drop`（或 `DELETE /v1/vector/collections/{collection}`），并在
-`docs/API.md` 标注危险操作。
-
----
-
-## B8（低）`/v1` 未知路径返回 `text/plain` 而不是 JSON
-
-```
-GET /v1/vector/nope      -> 404
+$ curl -i http://127.0.0.1:1578/metrics
+HTTP/1.1 500 Internal Server Error
 content-type: text/plain; charset=utf-8
-body: Not Found
+Internal Server Error
 ```
 
-`/v1` 的其余错误都是 `{error, message, detail}`。客户端（尤其根据 OpenAPI
-生成的客户端）通常会 `response.json()`，这里会抛解析异常而不是得到一个可读的
-错误对象。建议给 `/v1` 挂一个兜底 404，返回 `ErrorBody`。
+网关日志：
+
+```
+File "/home/parakeet/code/RAG/rag-store/rag_store/gateway/main.py", line 103, in _metrics
+    return Response(metrics.render(), media_type=metrics.CONTENT_TYPE)
+AttributeError: module 'rag_store.sdk.metrics' has no attribute 'CONTENT_TYPE'
+```
+
+`rag_store/sdk/metrics.py` 里只有 `render()`，从来没有定义 `CONTENT_TYPE`
+（`git grep CONTENT_TYPE` 在整个仓库里只有 `gateway/main.py:103` 这一处引用）。
+指标本身在内存里正常累加，只是无法导出。
+
+**建议**：改成字面量 `"text/plain; version=0.0.4; charset=utf-8"`（Prometheus 的
+标准 exposition 类型），或在 `metrics.py` 里补上该常量并加一条测试钉住
+`/metrics` 返回 200 且 `content-type` 正确。
 
 ---
 
-## 已确认正常的部分（供对照）
+## 已复核但**不是**问题（记录备查）
 
-- 三个 MCP mount（`/mcp/vector`、`/mcp/object`、`/mcp/graph`）`initialize`
-  均 200；workbench 的 `GatewayClient` 能正常建会话、调用并解析结构化结果。
-- `/v1/health` 同时报告 vector / object / graph，整体 `connected`。
-- `chunks_upsert` 的逐块 provenance（`pages` / `sections`）优先于文档级字段，
-  长度校验在 MCP 与 REST 两侧一致（422 信息清楚）。
-- `search` 返回 `chunk_id` / `document_id` / `content` / `page` / `score` /
-  `metadata.section`，与 workbench `RetrievedChunk` 互操作正常。
-- 大对象（1.2 MB）经 `presign_put` → MinIO 直传 → `presign_get` 读回，字节一致。
-- `object_remove_prefix` 正确删除前缀下所有对象；空前缀被 422 拒绝（合理）。
-- `?bucket=` 在 `GET`/`HEAD`/`DELETE`/`LIST` 上均生效（问题只在写入路径，见 B2）。
+- `presign GET` 对不存在的对象返回 `200` + URL，由 MinIO 自己回 404——S3 的正常语义。
+- 健康检查新增的 `bucket_ready` 字段：workbench 只在 `/api/ingest/targets` 读取它，
+  不依赖精确形状，新增字段无影响。
+- REST 与 MCP 存档的 key 在字符串层面不同（见 C2），但 workbench 只用 MCP，不存在
+  跨路径混用。
+- 审计表的 `bytes_out` 两条路径都没有填（恒为 0）。不是错误，但该字段目前没有
+  信息量，排查流量时不要依赖它。
+- `GET /healthz` 正常（200），语义是"进程存活"，与后端连通性无关；后端状态看
+  `/v1/health` 或 MCP 的 `health`。
