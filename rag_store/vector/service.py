@@ -42,6 +42,10 @@ class VectorStoreError(RuntimeError):
     """A storage failure the caller can act on (bad collection, dimension mismatch)."""
 
 
+class CollectionNotFound(VectorStoreError):
+    """The collection does not exist — a 404, not a bad parameter."""
+
+
 class VectorStore:
     def __init__(self, settings: Settings | None = None,
                  endpoints: StorageEndpoints | None = None):
@@ -130,12 +134,28 @@ class VectorStore:
 
     def describe(self, client: MilvusClient, collection: str) -> dict:
         if not client.has_collection(collection):
-            raise VectorStoreError(f"collection {collection!r} does not exist")
+            raise CollectionNotFound(f"collection {collection!r} does not exist")
         description = client.describe_collection(collection)
         fields = [f.get("name") for f in description.get("fields", [])]
         return {"name": collection, "dimension": self.dimension(client, collection),
                 "row_count": self.row_count(client, collection), "loaded": True,
                 "fields": fields}
+
+    def drop_collection(self, client: MilvusClient, collection: str) -> dict:
+        """Delete a collection and everything in it.
+
+        Irreversible, so it is its own call rather than a flag on ensure: a
+        caller that mistypes `collection_ensure` must not be able to destroy a
+        collection, and one that mistypes `drop` gets a 404 instead.
+        """
+        if not client.has_collection(collection):
+            raise CollectionNotFound(f"collection {collection!r} does not exist")
+        try:
+            client.drop_collection(collection_name=collection)
+        except Exception as exc:
+            raise VectorStoreError(f"Milvus drop failed for {collection!r}: {exc}") from exc
+        logger.warning("Milvus collection dropped name=%s", collection)
+        return {"collection": collection, "dropped": True}
 
     def row_count(self, client: MilvusClient, collection: str) -> int:
         """Rows visible right now.
@@ -251,7 +271,10 @@ class VectorStore:
         if not client.has_collection(collection):
             return []
         present = set(self.fields(client, collection))
-        output_fields = [f for f in ("id", "doc_id", "chunk_index", "content",
+        # `doc_name` must be in this list: it is its own Milvus column, so
+        # omitting it here is what blanked it out even though the fallback below
+        # reads it correctly.
+        output_fields = [f for f in ("id", "doc_id", "doc_name", "chunk_index", "content",
                                      "title", "url", "page", "metadata")
                          if f in present]
         rows = client.query(
@@ -263,6 +286,8 @@ class VectorStore:
         chunks = []
         for row in rows or []:
             metadata = row.get("metadata") or {}
+            if not isinstance(metadata, dict):
+                metadata = {}
             chunks.append({
                 "chunk_id": str(row.get("id") or ""),
                 "document_id": str(row.get("doc_id") or document_id),
@@ -271,14 +296,26 @@ class VectorStore:
                 "url": row.get("url") or None,
                 "page": row.get("page"),
                 "chunk_index": int(row.get("chunk_index") or 0),
-                "metadata": metadata if isinstance(metadata, dict) else {},
+                "score": 0.0,
+                "metadata": {
+                    # `doc_name` is a column of its own, not part of the JSON:
+                    # reading it back out of `metadata` yielded an empty string
+                    # and made a chunks_list round trip lossy. `collection` is
+                    # the argument, never stored, so the same applies.
+                    "doc_name": str(row.get("doc_name") or ""),
+                    "section": metadata.get("section"),
+                    "chunk_index": int(row.get("chunk_index") or 0),
+                    "embedding_model": str(metadata.get("embedding_model") or ""),
+                    "collection": collection,
+                    "extra": {},
+                },
             })
         return sorted(chunks, key=lambda item: item["chunk_index"])
 
     def delete_chunks(self, client: MilvusClient, *, collection: str,
                       document_id: str) -> dict:
         if not client.has_collection(collection):
-            raise VectorStoreError(f"collection {collection!r} does not exist")
+            raise CollectionNotFound(f"collection {collection!r} does not exist")
         try:
             client.delete(collection_name=collection,
                           filter=f'doc_id == "{document_id}"')

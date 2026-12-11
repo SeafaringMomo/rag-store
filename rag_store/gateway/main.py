@@ -154,8 +154,14 @@ class _RestAuthMiddleware:
         metrics.AUTH_FAILURES.labels(reason="invalid_token").inc()
         metadata = (f', resource_metadata="{self.resource_metadata_url}"'
                     if self.resource_metadata_url else "")
+        # Same `ErrorBody` shape as every other `/v1` error, so a client needs
+        # one parser rather than an OAuth branch (`error_description`) and a
+        # gateway branch (`message`). `error` keeps the OAuth value
+        # (`invalid_token`) because the RFC 6750 `WWW-Authenticate` header
+        # already says it and callers match on it.
         body = json.dumps({"error": "invalid_token",
-                           "error_description": "Authentication required"}).encode()
+                           "message": "Authentication required",
+                           "detail": None}).encode()
         await send({"type": "http.response.start", "status": 401,
                     "headers": [(b"content-type", b"application/json"),
                                 (b"content-length", str(len(body)).encode()),

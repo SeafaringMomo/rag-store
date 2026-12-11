@@ -32,13 +32,15 @@ from starlette.routing import Route
 
 from rag_store.graph import contracts as graph_contracts
 from rag_store.object import contracts as object_contracts
+from rag_store.object.service import ObjectNotFound, ObjectStoreError, ObjectTooLarge
 from rag_store.sdk import metrics, validation
 from rag_store.sdk.audit import AuditLog
 from rag_store.sdk.auth import (SCOPE_READ, SCOPE_WRITE, Caller, ERROR_UNAUTHORIZED,
                                  caller_from_token)
 from rag_store.sdk.settings import Settings, load_settings
 from rag_store.vector import contracts as vector_contracts
-from rag_store.vector.service import VectorStore, VectorStoreError
+from rag_store.vector.service import (CollectionNotFound, VectorStore,
+                                      VectorStoreError)
 
 SERVER_VECTOR = "vector"
 SERVER_OBJECT = "object"
@@ -223,7 +225,23 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
             _audit(ctx, request, server=server, tool=tool, status=status,
                    started=started, target=target, error=exc.message)
             response = _error(exc.status, exc.error, exc.message, exc.detail)
-        except (VectorStoreError, validation.ValidationFailure, ValueError) as exc:
+        except CollectionNotFound as exc:
+            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_ERROR,
+                   started=started, target=target, error=str(exc))
+            response = _error(404, "not_found", str(exc))
+        except ObjectNotFound as exc:
+            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_ERROR,
+                   started=started, target=target, error=str(exc))
+            response = _error(404, "not_found", str(exc))
+        except ObjectTooLarge as exc:
+            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_ERROR,
+                   started=started, target=target, error=str(exc))
+            response = _error(413, "payload_too_large", str(exc),
+                              detail={"size": exc.size, "max_inline_bytes": exc.max_bytes,
+                                      "presign_endpoint":
+                                          f"/v1/objects/{exc.key}/presign"})
+        except (VectorStoreError, validation.ValidationFailure,
+                ObjectStoreError, ValueError) as exc:
             _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_ERROR,
                    started=started, target=target, error=str(exc))
             response = _error(422, "invalid_request", str(exc))
@@ -287,6 +305,12 @@ def routes(settings: Settings | None = None) -> list[Route]:
             client = c.vector.client(timeout=10)
             payload = c.vector.describe(client, name)
             return _json(vector_contracts.CollectionInfo.model_validate(payload))
+
+        async def drop_collection(request, c, caller) -> Response:
+            name = validation.collection_name(request.path_params["collection"])
+            client = c.vector.client(timeout=20)
+            payload = c.vector.drop_collection(client, name)
+            return _json(vector_contracts.DropCollectionResult.model_validate(payload))
 
         async def search(request, c, caller) -> Response:
             body: ChunksSearchRequest = await _body(request, ChunksSearchRequest)
@@ -368,6 +392,11 @@ def routes(settings: Settings | None = None) -> list[Route]:
                    "collection_ensure", create_collection),
             _route("/vector/collections/{collection}", ["GET"], SCOPE_READ, SERVER_VECTOR,
                    "collection_describe", describe),
+            # Declared before `{collection}/documents/...`: a drop and a chunk
+            # delete have different path shapes, but keeping the collection-level
+            # routes together makes the danger obvious in one place.
+            _route("/vector/collections/{collection}", ["DELETE"], SCOPE_WRITE,
+                   SERVER_VECTOR, "collection_drop", drop_collection),
             _route("/vector/chunks/search", ["POST"], SCOPE_READ, SERVER_VECTOR,
                    "chunks_search", search),
             _route("/vector/collections/{collection}/documents/{document_id}/chunks",
@@ -396,7 +425,8 @@ def routes(settings: Settings | None = None) -> list[Route]:
                 data = base64.b64decode(body.data, validate=True)
             except (binascii.Error, ValueError) as exc:
                 raise RestError(422, "invalid_request", "data is not valid base64") from exc
-            payload = c.objects.put_object(data, key, body.content_type)
+            payload = c.objects.put_object(data, key, body.content_type,
+                                           bucket=request.query_params.get("bucket") or None)
             return _json(object_contracts.ObjectWritten.model_validate(payload))
 
         async def get_object(request, c, caller) -> Response:
@@ -564,6 +594,10 @@ def routes(settings: Settings | None = None) -> list[Route]:
     async def openapi_doc(request: Request, ctx: RestContext, _caller: Caller) -> Response:
         return JSONResponse(openapi(ctx.settings))
 
+    async def not_found(request: Request, ctx: RestContext, _caller: Caller) -> Response:
+        raise RestError(404, "not_found",
+                        f"no such route: {request.method} {request.url.path}")
+
     return [
         _route("/openapi.json", ["GET"], SCOPE_READ, "gateway", "rest_openapi",
                openapi_doc),
@@ -571,6 +605,11 @@ def routes(settings: Settings | None = None) -> list[Route]:
         *vector_routes(),
         *object_routes(),
         *graph_routes(),
+        # Last, so every real route above wins. Without it Starlette answers an
+        # unknown `/v1/...` with a `text/plain` "Not Found", and a generated
+        # client that calls `.json()` raises instead of reporting the error.
+        _route("/{path:path}", ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+               SCOPE_READ, "gateway", "rest_not_found", not_found),
     ]
 
 
@@ -643,7 +682,13 @@ def openapi(settings: Settings | None = None) -> dict:
                     "summary": "Dimension, row count and fields of one collection",
                     "security": [{"bearer": []}],
                     "parameters": [_path_param("collection")],
-                    "responses": {"200": ok(vector_contracts.CollectionInfo), **errors}}},
+                    "responses": {"200": ok(vector_contracts.CollectionInfo), **errors}},
+            "delete": {"operationId": "collection_drop",
+                       "summary": "Drop a collection and every vector in it (irreversible)",
+                       "security": [{"bearer": []}],
+                       "parameters": [_path_param("collection")],
+                       "responses": {"200": ok(vector_contracts.DropCollectionResult),
+                                     "404": err, **errors}}},
         "/v1/vector/chunks/search": {
             "post": {"operationId": "chunks_search",
                      "summary": "Search chunks by embedding",
@@ -689,7 +734,7 @@ def openapi(settings: Settings | None = None) -> dict:
             "post": {"operationId": "object_presign",
                      "summary": "Time-limited URL to read or write the object directly",
                      "security": [{"bearer": []}],
-                     "parameters": [_path_param("key")],
+                     "parameters": [_path_param("key"), _bucket_param()],
                      "requestBody": body(PresignRequest),
                      "responses": {"200": ok(object_contracts.PresignResult), **errors}}},
         "/v1/graph/health": {
@@ -761,19 +806,20 @@ def openapi(settings: Settings | None = None) -> dict:
         "/v1/objects/{key}": {
             "put": {"operationId": "object_put", "summary": "Write an object (base64 body)",
                     "security": [{"bearer": []}],
-                    "parameters": [_path_param("key")], "requestBody": body(ObjectPutRequest),
+                    "parameters": [_path_param("key"), _bucket_param()],
+                    "requestBody": body(ObjectPutRequest),
                     "responses": {"200": ok(object_contracts.ObjectWritten), **errors}},
             "get": {"operationId": "object_get", "summary": "Read an object (base64 body)",
                     "security": [{"bearer": []}],
-                    "parameters": [_path_param("key")],
+                    "parameters": [_path_param("key"), _bucket_param()],
                     "responses": {"200": ok(object_contracts.ObjectPayload), **errors}},
             "head": {"operationId": "object_stat", "summary": "Size, ETag and type",
                      "security": [{"bearer": []}],
-                     "parameters": [_path_param("key")],
+                     "parameters": [_path_param("key"), _bucket_param()],
                      "responses": {"200": ok(object_contracts.ObjectStat), **errors}},
             "delete": {"operationId": "object_remove", "summary": "Remove an object",
                        "security": [{"bearer": []}],
-                       "parameters": [_path_param("key")],
+                       "parameters": [_path_param("key"), _bucket_param()],
                        "responses": {"200": ok(object_contracts.RemoveResult), **errors}}},
     }
 
@@ -796,6 +842,17 @@ def openapi(settings: Settings | None = None) -> dict:
 
 def _path_param(name: str) -> dict:
     return {"name": name, "in": "path", "required": True, "schema": {"type": "string"}}
+
+
+def _bucket_param() -> dict:
+    """`?bucket=` is accepted on every object route, including the writes.
+
+    Listed here rather than inline so a route added later cannot quietly omit
+    it — an `?bucket=` a client sends and the server ignores is the worst case:
+    the write succeeds into the wrong bucket and the response says otherwise.
+    """
+    return {"name": "bucket", "in": "query", "schema": {"type": "string"},
+            "description": "Target bucket; defaults to MINIO_BUCKET"}
 
 
 def rest_context(settings: Settings | None = None) -> RestContext:

@@ -1,0 +1,121 @@
+"""Vector backend: the read-back shape and the destructive calls.
+
+Milvus is faked at the client boundary. What these pin is what a live server
+cannot show in a review: `chunks_list` must return the same metadata shape
+`search` does, and dropping a collection must be an explicit, separate call.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from rag_store.sdk.settings import Settings
+from rag_store.vector.service import (CollectionNotFound, VectorStore,
+                                      VectorStoreError)
+
+
+def settings_for(tmp_path: Path, **overrides) -> Settings:
+    base = dict(
+        gateway_host="127.0.0.1", gateway_port=8765, public_url="",
+        auth_mode="dev", dev_token="t", dev_scopes="rag:read,rag:write",
+        admin_password="s3cret", access_token_ttl=3600, refresh_token_ttl=3600,
+        max_body_bytes=8 * 1024 * 1024, max_inline_object_bytes=1024 * 1024,
+        presign_ttl=900, service_version="test", rest_enabled=True,
+        mcp_enabled=False,
+        audit_database=tmp_path / "audit.sqlite3",
+        milvus_uri="http://127.0.0.1:19530", milvus_token="", milvus_database="",
+        milvus_collection="c", minio_endpoint="", minio_access_key="",
+        minio_secret_key="", minio_bucket="b", minio_secure=False,
+        neo4j_uri="", neo4j_user="", neo4j_password="", neo4j_database="",
+        neo4j_workspace="")
+    base.update(overrides)
+    return Settings(**base)
+
+
+class FakeMilvus:
+    """Only what the SQL-free paths touch: field discovery and `query`."""
+
+    def __init__(self, rows: list[dict], fields: list[str] | None = None,
+                 exists: bool = True) -> None:
+        self.rows = rows
+        self._fields = fields or ["id", "doc_id", "doc_name", "chunk_index",
+                                  "content", "title", "url", "page", "metadata"]
+        self.exists = exists
+        self.dropped: list[str] = []
+        self.filter = ""
+
+    def has_collection(self, _name: str) -> bool:
+        return self.exists
+
+    def describe_collection(self, _name: str) -> dict:
+        return {"fields": [{"name": n} for n in self._fields]}
+
+    def query(self, *, collection_name, filter, output_fields, limit, **kwargs):
+        self.filter = filter
+        # Milvus returns *only* the requested fields. Projecting here is what
+        # makes this fake able to catch a missing entry in output_fields —
+        # returning the whole row hid exactly the bug this file pins.
+        return [{name: row.get(name) for name in output_fields} for row in self.rows]
+
+    def drop_collection(self, *, collection_name: str) -> None:
+        self.dropped.append(collection_name)
+
+
+def test_document_chunks_returns_the_same_metadata_shape_as_search(tmp_path) -> None:
+    """B6: a chunks_list round trip used to blank out doc_name and collection.
+
+    `doc_name` is its own Milvus column, not a key inside the metadata JSON, so
+    reading it back out of `metadata` always produced `""`. `collection` is the
+    call's argument and is never stored at all. Both must be filled in, or a
+    caller that rebuilds an index from chunks_list silently loses the title.
+    """
+    store = VectorStore(settings_for(tmp_path))
+    client = FakeMilvus([{
+        "id": "doc1-0", "doc_id": "doc1", "doc_name": "报告.pdf", "chunk_index": 0,
+        "content": "hello", "title": "报告.pdf", "url": None, "page": 3,
+        "metadata": {"section": "2.1", "chunk_index": 0, "embedding_model": "bge-m3"},
+    }])
+
+    chunk = store.document_chunks(client, "docs", "doc1")[0]
+
+    assert chunk["metadata"]["doc_name"] == "报告.pdf"
+    assert chunk["metadata"]["collection"] == "docs"
+    assert chunk["metadata"]["section"] == "2.1"
+    assert chunk["metadata"]["embedding_model"] == "bge-m3"
+    assert chunk["page"] == 3
+    assert chunk["title"] == "报告.pdf"
+
+
+def test_document_chunks_tolerates_a_null_metadata_column(tmp_path) -> None:
+    """An old row may have no metadata at all; the shape must still hold."""
+    store = VectorStore(settings_for(tmp_path))
+    client = FakeMilvus([{"id": "d-0", "doc_id": "d", "chunk_index": 0,
+                          "content": "x", "metadata": None}])
+
+    chunk = store.document_chunks(client, "docs", "d")[0]
+
+    assert chunk["metadata"]["collection"] == "docs"
+    assert chunk["metadata"]["section"] is None
+
+
+def test_drop_collection_deletes_it(tmp_path) -> None:
+    """B7: cleanup through the gateway, not a side door into pymilvus."""
+    store = VectorStore(settings_for(tmp_path))
+    client = FakeMilvus([])
+
+    result = store.drop_collection(client, "probe_123")
+
+    assert result == {"collection": "probe_123", "dropped": True}
+    assert client.dropped == ["probe_123"]
+
+
+def test_drop_collection_refuses_a_missing_collection(tmp_path) -> None:
+    """A typo must be an error, not a silent success."""
+    store = VectorStore(settings_for(tmp_path))
+    client = FakeMilvus([], exists=False)
+
+    with pytest.raises(CollectionNotFound, match="does not exist"):
+        store.drop_collection(client, "typo")
+
+    assert client.dropped == []

@@ -42,6 +42,7 @@ class FakeVectorStore:
 
     def __init__(self) -> None:
         self.upserts: list[dict] = []
+        self.dropped: list[str] = []
 
     def health(self) -> dict:
         return {"status": "connected", "uri": "http://fake:19530", "database": "default",
@@ -82,10 +83,15 @@ class FakeVectorStore:
     def delete_chunks(self, _client, *, collection, document_id) -> dict:
         return {"collection": collection, "document_id": document_id, "deleted": True}
 
+    def drop_collection(self, _client, name) -> dict:
+        self.dropped.append(name)
+        return {"collection": name, "dropped": True}
+
 
 class FakeObjectStore:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
+        self.last_bucket: str | None = None
 
     def health(self) -> dict:
         return {"status": "connected", "endpoint": "fake:9000", "bucket": "test-documents",
@@ -98,6 +104,7 @@ class FakeObjectStore:
                 "count": len(items), "truncated": False, "objects": items}
 
     def put_object(self, data, key, content_type="application/octet-stream", bucket=None) -> dict:
+        self.last_bucket = bucket
         self.objects[key] = data
         return {"bucket": bucket or "test-documents", "key": key, "size": len(data),
                 "etag": "e"}
@@ -248,7 +255,14 @@ def test_rest_requires_a_bearer_token(rest_app) -> None:
 
     assert response.status_code == 401
     assert "Bearer" in response.headers["www-authenticate"]
-    assert response.json()["error"] == "invalid_token"
+    body = response.json()
+    assert body["error"] == "invalid_token"
+    # B4: the 401 body is the same `ErrorBody` the rest of `/v1` uses, so a
+    # client needs one parser (`message`) instead of an OAuth branch that reads
+    # `error_description`.
+    assert body["message"] == "Authentication required"
+    assert "error_description" not in body
+    assert set(body) == {"error", "message", "detail"}
 
 
 def test_rest_rejects_a_wrong_token(rest_app) -> None:
@@ -388,8 +402,151 @@ def test_object_path_traversal_is_refused(rest_app) -> None:
     assert response.status_code == 422
 
 
-# ------------------------------------------------------------------ openapi
-def test_openapi_describes_every_route(rest_app) -> None:
+def test_object_key_accepts_real_file_names(rest_app) -> None:
+    """B1: a Chinese / spaced / parenthesised name must be storable.
+
+    The old `[A-Za-z0-9._/-]` allowlist rejected every non-ASCII file name, so
+    a Chinese document could not be uploaded at all — the client had to
+    base64url the name into an unreadable key. S3 accepts any UTF-8 key, and so
+    must the gateway.
+    """
+    client, _vector, objects, _graph = rest_app
+
+    for key in ("documents/d1/报告.pdf", "documents/d1/my report.pdf",
+                "documents/d1/report(v2).pdf", "documents/d1/a#b&c.md"):
+        # Quoted the way a real client must quote it: `#` and a space are not
+        # legal raw in a path, so the *client* encodes them and the gateway
+        # decodes back to the original name. A 200 here is the point of B1.
+        from urllib.parse import quote
+
+        response = client.put(f"/v1/objects/{quote(key)}", headers=AUTH,
+                              json={"data": base64.b64encode(b"x").decode()})
+        assert response.status_code == 200, key
+        assert key in objects.objects, key
+
+
+def test_object_key_still_refuses_traversal_and_leading_slash(rest_app) -> None:
+    """Widening the allowlist must not widen the path-traversal guard."""
+    from rag_store.sdk import validation
+
+    for key in ("documents/../secret", "a/./b", "/abs/path", "a\x00b", "a\tb"):
+        with pytest.raises(validation.ValidationFailure):
+            validation.object_key(key)
+
+    with pytest.raises(validation.ValidationFailure):
+        validation.object_prefix("")
+
+
+def test_object_put_honours_the_bucket_parameter(rest_app) -> None:
+    """B2: `?bucket=` on PUT used to be silently dropped.
+
+    Every other object route read it, so a client following the convention wrote
+    into the default bucket and the response still named the bucket it asked
+    for. The write must land where the caller said.
+    """
+    client, _vector, objects, _graph = rest_app
+
+    response = client.put("/v1/objects/probe/x.txt?bucket=other-bucket", headers=AUTH,
+                          json={"data": base64.b64encode(b"hi").decode()})
+
+    assert response.status_code == 200
+    assert response.json()["bucket"] == "other-bucket"
+    assert objects.last_bucket == "other-bucket"
+
+
+def test_object_openapi_documents_the_bucket_parameter(rest_app) -> None:
+    """The document and the implementation must agree on `?bucket=`."""
+    client, *_ = rest_app
+
+    document = client.get("/v1/openapi.json", headers=AUTH).json()
+    for operation in ("put", "get", "head", "delete"):
+        params = document["paths"]["/v1/objects/{key}"][operation]["parameters"]
+        assert any(p["name"] == "bucket" for p in params), operation
+    presign = document["paths"]["/v1/objects/{key}/presign"]["post"]["parameters"]
+    assert any(p["name"] == "bucket" for p in presign)
+
+
+def test_object_get_returns_404_for_a_missing_key(rest_app) -> None:
+    """A missing object is the caller's answer, not an upstream failure."""
+    from rag_store.object.service import ObjectNotFound
+
+    client, _vector, objects, _graph = rest_app
+
+    def raise_not_found(key, bucket=None, max_bytes=None):
+        raise ObjectNotFound(f"object {key} does not exist")
+
+    objects.get_object = raise_not_found
+    response = client.get("/v1/objects/documents/d1/missing.md", headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.json()["error"] == "not_found"
+
+
+def test_object_get_returns_413_with_a_presign_hint(rest_app) -> None:
+    """B3: "too large" is not a bad parameter, and the caller needs a way out.
+
+    It used to surface as 502 `upstream_error` with an MCP-only hint
+    (`presign_get`), leaving a REST client with no discoverable next step.
+    """
+    from rag_store.object.service import ObjectTooLarge
+
+    client, _vector, objects, _graph = rest_app
+
+    def raise_too_large(key, bucket=None, max_bytes=None):
+        raise ObjectTooLarge(key, 2_000_000, 1_000_000)
+
+    objects.get_object = raise_too_large
+    response = client.get("/v1/objects/documents/d1/big.pdf", headers=AUTH)
+
+    assert response.status_code == 413
+    body = response.json()
+    assert body["error"] == "payload_too_large"
+    assert body["detail"]["size"] == 2_000_000
+    assert body["detail"]["presign_endpoint"] == "/v1/objects/documents/d1/big.pdf/presign"
+
+
+def test_unknown_v1_path_returns_an_error_body(rest_app) -> None:
+    """B8: unknown routes must be JSON, not `text/plain` "Not Found".
+
+    A generated client calls `.json()` on every response; plain text makes it
+    raise a parse error instead of reporting a 404.
+    """
+    client, *_ = rest_app
+
+    response = client.get("/v1/vector/nope", headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["error"] == "not_found"
+
+
+def test_collection_drop_removes_it_and_404s_when_absent(rest_app) -> None:
+    """B7: cleanup without reaching past the gateway for pymilvus."""
+    client, vector, *_ = rest_app
+
+    dropped = client.delete("/v1/vector/collections/tmp_documents", headers=AUTH)
+    assert dropped.status_code == 200
+    assert dropped.json() == {"collection": "tmp_documents", "dropped": True}
+    assert vector.dropped == ["tmp_documents"]
+
+
+def test_collection_drop_returns_404_for_a_missing_collection(rest_app) -> None:
+    """A mistyped drop is a 404, matching the document's error table."""
+    from rag_store.vector.service import CollectionNotFound
+
+    client, vector, *_ = rest_app
+
+    def raise_not_found(_client, name):
+        raise CollectionNotFound(f"collection {name!r} does not exist")
+
+    vector.drop_collection = raise_not_found
+    response = client.delete("/v1/vector/collections/typo", headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.json()["error"] == "not_found"
+
+
+
     client, *_ = rest_app
 
     response = client.get("/v1/openapi.json", headers=AUTH)
@@ -448,6 +605,11 @@ def test_api_document_lists_every_route() -> None:
     for route in routes(settings_for(Path("/tmp"))):
         path = getattr(route, "path", "")
         if not path.startswith("/") or path == "/openapi.json":
+            continue
+        # The catch-all 404 handler has no resource name to document; the
+        # document states the rule ("unknown /v1 routes return ErrorBody")
+        # rather than listing `/{path}`.
+        if path == "/{path:path}":
             continue
         # Starlette spells a catch-all segment `{key:path}`; the document uses
         # the HTTP-facing spelling `{key}`.

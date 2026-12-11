@@ -23,9 +23,20 @@ TModel = TypeVar("TModel", bound=BaseModel)
 # Milvus accepts letters, digits, underscores; keep it strict so a typo cannot
 # create a second collection next to the intended one.
 COLLECTION_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,254}$")
-OBJECT_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,1023}$")
 DOCUMENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+OBJECT_KEY_MAX_LENGTH = 1024
 VECTOR_ENCODINGS = ("f32_base64", "f32_list")
+
+# What an object key may not carry, whatever else it says. S3 itself stores any
+# UTF-8 key, so a real file name ("报告 (v2).pdf") must survive; the rules below
+# are the ones that stop a key from being ambiguous or dangerous rather than
+# merely unusual. Control characters are rejected because they are invisible in
+# a log line and a console listing.
+_OBJECT_KEY_FORBIDDEN = frozenset(chr(code) for code in range(0x20)) | {"\x7f"}
+_OBJECT_KEY_REASONS = ("key must not be empty", "key must not exceed 1024 characters",
+                       "key must not start with '/'", "key must not contain '.' or '..' "
+                       "path segments", "key must not contain control characters")
+
 
 
 class ValidationFailure(ValueError):
@@ -48,21 +59,50 @@ def document_id(value: str) -> str:
     return text
 
 
-def object_key(value: str) -> str:
-    key = (value or "").strip()
-    if not key or not OBJECT_KEY_PATTERN.match(key):
-        raise ValidationFailure("object key has invalid characters")
+def _object_key_problem(key: str) -> str:
+    """The first rule `key` breaks, or an empty string when it is acceptable.
+
+    Separate from `object_key` so a prefix can be checked with the same rules:
+    the two must not drift, and a prefix is a key without the trailing leaf.
+    """
+    if not key:
+        return _OBJECT_KEY_REASONS[0]
+    if len(key) > OBJECT_KEY_MAX_LENGTH:
+        return _OBJECT_KEY_REASONS[1]
+    if key.startswith("/"):
+        return _OBJECT_KEY_REASONS[2]
     if any(part in (".", "..") for part in key.split("/")):
-        raise ValidationFailure("object key must not contain '.' or '..' path segments")
+        return _OBJECT_KEY_REASONS[3]
+    if any(ch in _OBJECT_KEY_FORBIDDEN for ch in key):
+        return _OBJECT_KEY_REASONS[4]
+    return ""
+
+
+def object_key(value: str) -> str:
+    """An object key: any UTF-8 text S3 would accept, minus the unsafe shapes.
+
+    Deliberately *not* a `[A-Za-z0-9._/-]` allowlist. That rejected every real
+    file name outside ASCII — a Chinese document name could not be stored at
+    all — while stopping nothing S3 does not already normalise. The ASCII rule
+    stays on `collection` (Milvus has no such latitude); the object store is
+    S3's, so it follows S3's contract.
+    """
+    key = value or ""
+    problem = _object_key_problem(key)
+    if problem:
+        raise ValidationFailure(problem)
     return key
 
 
 def object_prefix(value: str) -> str:
-    prefix = (value or "").strip().lstrip("/")
+    prefix = (value or "").lstrip("/")
     if not prefix:
         raise ValidationFailure("prefix must not be empty")
-    if not OBJECT_KEY_PATTERN.match(prefix.rstrip("/")):
-        raise ValidationFailure("prefix has invalid characters")
+    # A trailing '/' is the normal way to scope a listing to one directory; the
+    # rules apply to the part before it.
+    problem = _object_key_problem(prefix.rstrip("/"))
+    if problem:
+        raise ValidationFailure(f"prefix: {problem}")
     return prefix
 
 

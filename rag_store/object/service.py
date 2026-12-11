@@ -25,11 +25,43 @@ class ObjectStoreError(RuntimeError):
     """A storage failure with a message the caller can act on."""
 
 
+class ObjectNotFound(ObjectStoreError):
+    """The key does not exist in the bucket — a 404, not an upstream failure."""
+
+
+class ObjectTooLarge(ObjectStoreError):
+    """The object exists but exceeds the inline ceiling — a 413, not a params error.
+
+    Carries the facts a caller needs to switch to a presigned transfer, so the
+    REST layer does not have to parse them back out of the message.
+    """
+
+    def __init__(self, key: str, size: int, max_bytes: int):
+        super().__init__(
+            f"object {key} is {size} bytes, above the {max_bytes}-byte inline limit; "
+            "read it with a presigned GET (POST /v1/objects/{key}/presign, "
+            "or the presign_get tool over MCP)")
+        self.key = key
+        self.size = size
+        self.max_bytes = max_bytes
+
+
 def _http_pool(connect: float = 5, read: float = 30, retries: int = 1) -> urllib3.PoolManager:
     return urllib3.PoolManager(
         timeout=urllib3.util.Timeout(connect=connect, read=read),
         retries=urllib3.util.Retry(total=retries, backoff_factor=0.2,
                                    status_forcelist=[500, 502, 503, 504]))
+
+
+def _translate(key: str, exc: S3Error, action: str) -> ObjectStoreError:
+    """Map an S3 failure onto the one the HTTP caller can act on.
+
+    A missing key is the caller's answer (404), not a broken backend (502).
+    Everything else stays an upstream error.
+    """
+    if getattr(exc, "code", "") in ("NoSuchKey", "NoSuchObject", "XMinioInvalidObjectName"):
+        return ObjectNotFound(f"object {key} does not exist")
+    return ObjectStoreError(f"MinIO {action} failed for {key}: {exc}")
 
 
 class ObjectStore:
@@ -103,7 +135,7 @@ class ObjectStore:
         try:
             stat = self.client().stat_object(name, key)
         except S3Error as exc:
-            raise ObjectStoreError(f"MinIO stat failed for {key}: {exc}") from exc
+            raise _translate(key, exc, "stat") from exc
         modified = getattr(stat, "last_modified", None)
         return {"bucket": name, "key": key, "size": int(getattr(stat, "size", 0) or 0),
                 "etag": getattr(stat, "etag", "") or "",
@@ -120,17 +152,18 @@ class ObjectStore:
             size = int(getattr(stat, "size", 0) or 0)
             content_type = getattr(stat, "content_type", "") or ""
             if max_bytes is not None and size > max_bytes:
-                raise ObjectStoreError(
-                    f"object {key} is {size} bytes, above the {max_bytes}-byte inline limit; "
-                    "use presign_get for large objects")
-            response = store.get_object(name, key)
+                raise ObjectTooLarge(key, size, max_bytes)
+            try:
+                response = store.get_object(name, key)
+            except S3Error as exc:
+                raise _translate(key, exc, "get") from exc
             try:
                 payload = response.read()
             finally:
                 response.close()
                 response.release_conn()
         except S3Error as exc:
-            raise ObjectStoreError(f"MinIO get failed for {key}: {exc}") from exc
+            raise _translate(key, exc, "get") from exc
         return {"bucket": name, "key": key, "size": len(payload),
                 "content_type": content_type, "encoding": "base64",
                 "data": base64.b64encode(payload).decode("ascii"), "truncated": False}

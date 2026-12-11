@@ -73,7 +73,7 @@ Authorization: Bearer <access_token>
 
 ### 2.4 错误响应
 
-所有错误都是同一个结构：
+所有错误——**包括 `401`**——都是同一个结构，客户端只需一个解析分支：
 
 ```json
 {
@@ -82,6 +82,9 @@ Authorization: Bearer <access_token>
   "detail": null
 }
 ```
+
+`detail` 在可结构化时是对象（例如 `413` 会给出 `size` 与 `presign_endpoint`），
+否则为 `null`。未知的 `/v1/*` 路径同样返回这个结构，不会退化成 `text/plain`。
 
 `401` 一定带 `WWW-Authenticate`，客户端据此定位授权服务器：
 
@@ -93,9 +96,27 @@ WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://<host
 | --- | --- | --- |
 | `401` | `invalid_token` | 无 token，或 token 无效/过期 |
 | `403` | `insufficient_scope` | token 缺少所需 scope |
-| `404` | `not_found` | 目标实体/对象不存在 |
+| `404` | `not_found` | 未知路径，或目标实体/对象不存在 |
+| `413` | `payload_too_large` | 对象超过内联上限，改用预签名 GET |
 | `422` | `invalid_request` | 参数不合法（含向量维度不符、key 非法、长度不符） |
-| `502` | `upstream_error` | 后端不可达或报错 |
+| `502` | `upstream_error` | 后端不可达或后端自身报错 |
+
+`401` 的 `error` 沿用 OAuth 的 `invalid_token`（RFC 6750 的 `WWW-Authenticate`
+已经这么写），其余字段与上表一致。
+
+**对象读超限（`413`）**：`GET /v1/objects/{key}` 只内联到
+`RAG_STORE_MAX_INLINE_KB`，超过就返回 `413`，并在 `detail` 里给出出路：
+
+```json
+{
+  "error": "payload_too_large",
+  "message": "object documents/d1/big.pdf is 2097152 bytes, above the 1048576-byte inline limit; ...",
+  "detail": {"size": 2097152, "max_inline_bytes": 1048576,
+             "presign_endpoint": "/v1/objects/documents/d1/big.pdf/presign"}
+}
+```
+
+先 `POST` 那个 `presign_endpoint` 拿到 URL，再直接向 MinIO 取字节。
 
 每个响应都回带请求侧传入的 `x-request-id`（没有则为空串），可用于对账审计。
 
@@ -180,8 +201,19 @@ blob = base64.b64encode(np.asarray(vec, dtype="<f4").tobytes()).decode()
 | --- | --- | --- |
 | `collection` | 字母或下划线开头，仅字母/数字/下划线，≤255 | `422` |
 | `document_id` | 1–128 字符，字母/数字/`-`/`_` | `422` |
-| `key`（对象） | `[A-Za-z0-9][A-Za-z0-9._/-]*`，不含 `.`/`..` 段 | `422` |
+| `key`（对象） | 见下：允许任意 UTF-8，禁止控制字符、`..` 段、以 `/` 开头，≤1024 | `422` |
 | `entity_id`（图） | 1–255 字符，不含控制字符或反引号；允许 Unicode | `422` |
+
+**对象 key 遵循 S3 的规则，不是 ASCII 白名单。** 中文、空格、括号、`#`、`&`
+等真实文件名都合法，`documents/d1/报告 (v2).pdf` 可以直接作为 key。被拒绝的只有：
+
+- 空字符串，或长度超过 1024 字符；
+- 以 `/` 开头；
+- 含 `.` 或 `..` 路径段（防路径穿越）；
+- 含控制字符（`U+0000`–`U+001F`、`U+007F`）——它们在日志里不可见。
+
+客户端仍需按 URL 规则对 key 做百分号编码（`#`、空格等不是路径里的合法裸字符），
+网关会解码回原文件名，因此下载时 `Content-Disposition` 能还原原始名字。
 
 ### 4.4 幂等性
 
@@ -230,6 +262,7 @@ GET /v1/health          # rag:read
 | `GET` | `/v1/vector/collections` | `rag:read` |
 | `POST` | `/v1/vector/collections` | `rag:write` |
 | `GET` | `/v1/vector/collections/{collection}` | `rag:read` |
+| `DELETE` | `/v1/vector/collections/{collection}` | `rag:write` |
 
 列举：
 
@@ -257,6 +290,19 @@ POST /v1/vector/collections
   "fields": ["id", "doc_id", "doc_name", "chunk_index", "content", "vector",
              "title", "url", "page", "metadata"] }
 ```
+
+删除（**不可逆**，集合与其全部向量一起消失）：
+
+```
+DELETE /v1/vector/collections/{collection}   # rag:write
+```
+
+```json
+{ "collection": "docs", "dropped": true }
+```
+
+集合不存在返回 `404 not_found`。删除是独立调用而不是 `collection_ensure` 的
+一个标志：销毁不能藏在一个"创建"动词后面，一次手误的 `ensure` 不应能毁掉数据。
 
 ### 5.3 向量：写入片段
 
@@ -369,13 +415,17 @@ POST /v1/vector/collections/docs/chunks/backfill
 | `GET` | `/v1/objects?prefix=&bucket=&limit=` | `rag:read` | 递归列举（≤1000） |
 | `DELETE` | `/v1/objects?prefix=&bucket=&limit=` | `rag:write` | 按前缀批量删除（≤5000） |
 | `POST` | `/v1/objects/buckets` | `rag:write` | 确保 bucket 存在（幂等） |
-| `PUT` | `/v1/objects/{key}` | `rag:write` | base64 请求体写入 |
+| `PUT` | `/v1/objects/{key}?bucket=` | `rag:write` | base64 请求体写入 |
 | `GET` | `/v1/objects/{key}?bucket=` | `rag:read` | base64 响应体读取 |
 | `HEAD` | `/v1/objects/{key}?bucket=` | `rag:read` | 大小 / ETag / 类型（无响应体） |
 | `DELETE` | `/v1/objects/{key}?bucket=` | `rag:write` | 删除单个对象 |
-| `POST` | `/v1/objects/{key}/presign` | `rag:write` | 签发临时 GET/PUT URL |
+| `POST` | `/v1/objects/{key}/presign?bucket=` | `rag:write` | 签发临时 GET/PUT URL |
 
-`key` 可含 `/`。写入：
+`key` 可含 `/`，允许中文、空格等真实文件名（规则见 4.3）。**`?bucket=` 在包括
+`PUT` 在内的每一个对象路由上都生效**；缺省用 `MINIO_BUCKET`，响应体里的
+`bucket` 字段就是实际写入/读取的 bucket，可以据此核对。
+
+写入：
 
 ```json
 PUT /v1/objects/documents/d1/a.md
@@ -394,8 +444,11 @@ PUT /v1/objects/documents/d1/a.md
   "data": "<base64>", "truncated": false }
 ```
 
+不存在返回 `404 not_found`（不是 `502`：key 不存在是调用方的答案，不是后端故障）。
+
 **内联上限**：`GET` 只返回不超过 `RAG_STORE_MAX_INLINE_KB`（默认 1024）的对象；
-超过时返回 `422`，改用 `/presign` 拿临时 URL 直连 MinIO，字节不经过网关。
+超过时返回 `413 payload_too_large`，`detail.presign_endpoint` 给出该对象对应的
+presign 路径，改用 `/presign` 拿临时 URL 直连 MinIO，字节不经过网关。
 
 签发临时 URL：
 
@@ -541,6 +594,7 @@ POST /mcp/graph         # 11 个工具
 | `chunks_search` | read | `collection`, `query_vector` | `top_k`, `encoding`, `filter` |
 | `chunks_list` | read | `collection`, `document_id` | — |
 | `collection_ensure` | write | `collection`, `dimension` | — |
+| `collection_drop` | write | `collection` | —（**不可逆**） |
 | `chunks_upsert` | write | `collection`, `document_id`, `chunks`, `vectors` | `title`, `url`, `page`, `doc_name`, `embedding_model`, `section`, `pages`, `sections`, `encoding`, `replace` |
 | `chunks_delete` | write | `collection`, `document_id` | — |
 | `chunks_backfill_meta` | write | `collection`, `document_id`, `items` | — |
@@ -589,6 +643,7 @@ pydantic 定义。
 | `GET /v1/vector/collections` | `collections_list` |
 | `POST /v1/vector/collections` | `collection_ensure` |
 | `GET /v1/vector/collections/{c}` | `collection_describe` |
+| `DELETE /v1/vector/collections/{c}` | `collection_drop` |
 | `POST /v1/vector/chunks/search` | `chunks_search` |
 | `GET .../documents/{d}/chunks` | `chunks_list` |
 | `PUT .../documents/{d}/chunks` | `chunks_upsert` |
@@ -615,7 +670,7 @@ pydantic 定义。
 | （无 REST 路由） | `graph_edge_delete` |
 
 REST 是完整的，MCP 是它的适配层。`tests/test_mcp_rest.py::
-test_interface_document_lists_every_route` 保证新增路由必须同步写进本文档。
+test_api_document_lists_every_route` 保证新增路由必须同步写进本文档。
 
 ### 6.3 MCP 错误语义
 

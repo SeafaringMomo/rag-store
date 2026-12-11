@@ -61,8 +61,8 @@ def build_server(settings: Settings | None = None,
     oauth_mode = settings.auth_mode.lower() == "oauth"
 
     server = MCPServer(
-        name="simplerag-object",
-        title="SimpleRAG object storage",
+        name="rag-store-object",
+        title="rag-store object storage",
         description="MinIO bucket for original documents and conversion artifacts.",
         instructions=(
             "Use object_get for small artifacts (JSON/Markdown) and presign_get for "

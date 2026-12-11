@@ -96,6 +96,13 @@ class DeleteResult(BaseModel):
     deleted: bool = False
 
 
+class DropCollectionResult(BaseModel):
+    """Irreversible: the collection and every vector in it are gone."""
+
+    collection: str
+    dropped: bool = False
+
+
 class BackfillItem(BaseModel):
     chunk_id: str
     title: str | None = None

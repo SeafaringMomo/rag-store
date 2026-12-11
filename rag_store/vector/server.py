@@ -32,6 +32,7 @@ TOOL_SCOPES = {
     "collection_describe": SCOPE_READ,
     "chunks_search": SCOPE_READ,
     "collection_ensure": SCOPE_WRITE,
+    "collection_drop": SCOPE_WRITE,
     "chunks_upsert": SCOPE_WRITE,
     "chunks_delete": SCOPE_WRITE,
     "chunks_backfill_meta": SCOPE_WRITE,
@@ -62,8 +63,8 @@ def build_server(settings: Settings | None = None,
     oauth_mode = settings.auth_mode.lower() == "oauth"
 
     server = MCPServer(
-        name="simplerag-vector",
-        title="SimpleRAG vector store",
+        name="rag-store-vector",
+        title="rag-store vector store",
         description="Milvus collections holding document chunks and their embeddings.",
         instructions=(
             "Search with chunks_search: it returns a list of chunks, each carrying "
@@ -159,6 +160,23 @@ def build_server(settings: Settings | None = None,
             return validation.validate_output(
                 contracts.EnsureCollectionResult, payload,
                 server=SERVER_NAME, tool="collection_ensure")
+        except Exception as exc:
+            raise _fail(exc) from exc
+
+    @server.tool()
+    def collection_drop(collection: str) -> contracts.DropCollectionResult:
+        """Delete a collection and every vector in it. Irreversible.
+
+        Separate from `collection_ensure` on purpose: destruction is never a
+        flag on a create call, so a mistyped name cannot wipe a collection.
+        """
+        try:
+            name = validation.collection_name(collection)
+            client = store.client(timeout=20)
+            payload = store.drop_collection(client, name)
+            return validation.validate_output(
+                contracts.DropCollectionResult, payload,
+                server=SERVER_NAME, tool="collection_drop")
         except Exception as exc:
             raise _fail(exc) from exc
 
