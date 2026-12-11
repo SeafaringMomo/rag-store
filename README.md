@@ -151,10 +151,36 @@ RAG_STORE_MAX_INLINE_KB=1024
 `RAG_STORE_AUTH_MODE`、`RAG_STORE_DEV_TOKEN` 与端口在两侧必须一致。工作台
 （`rag-workbench`，原 `SimpleRAG`）的 `.env.example` 已使用同一组名字。
 
+## TUI（运维终端）
+
+网关的运维客户端，走 `/v1`，不直连后端。它是**独立工具**，不在容器镜像里：
+
+```bash
+uv pip install -e '.[tui]' --python .venv/bin/python
+.venv/bin/rag-store-tui --url http://127.0.0.1:1578     # 或 RAG_STORE_TUI_URL
+```
+
+认证与 REST 相同（`RAG_STORE_TUI_TOKEN` 或登录屏输入）。五个页面：
+
+| 页 | 读 | 写 |
+| --- | --- | --- |
+| 仪表盘 | `/v1/health` | — |
+| 向量 | 集合、维度、片段 | 建/删集合、删片段 |
+| 对象 | 列举、预览、下载 | 上传、删除 |
+| 图谱 | 搜索、节点、邻居、子图 | —（图谱归 LightRAG 引擎） |
+| 审计 | `GET /v1/audit` | —（需 `rag:admin`） |
+
+超过 `RAG_STORE_MAX_INLINE_KB` 的对象，预览会提示改用预签名直连，下载与上传
+的字节**不经过网关**。删除类操作要求键入对象名确认。`r` 刷新当前页。
+
+标签页按需加载：登录后只拉当前页，其余在首次切到时加载，避免一次打出十几个
+后端请求。设计见 `docs/TUI-DESIGN.md`。
+
 ## 测试
 
 ```bash
 .venv/bin/python -m pytest tests -q      # 进程内契约测试
 ```
 
-测试在驱动边界打桩，不需要 Milvus / MinIO / Neo4j 在跑。
+测试在驱动边界打桩，不需要 Milvus / MinIO / Neo4j 在跑。TUI 测试用
+`httpx.MockTransport` 假装网关，同样不需要真实服务。

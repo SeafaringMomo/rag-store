@@ -582,6 +582,33 @@ POST /v1/graph/edges
   留空即 LightRAG 的默认 `base`。**必须与查询端一致**，否则网关读写的是一张
   应用永远看不到的图。
 
+### 5.8 审计（`rag:admin`）
+
+```
+GET /v1/audit?limit=100&status=&tool=&server=&since=   # rag:admin
+```
+
+```json
+{
+  "count": 2,
+  "entries": [
+    { "id": 411, "created_at": "2026-12-11T07:13:09+00:00", "request_id": "",
+      "server": "graph", "tool": "graph_nodes_list", "client_id": "dev",
+      "subject": "dev", "scope": "rag:read rag:write rag:admin",
+      "target": "", "status": "ok", "latency_ms": 53,
+      "bytes_in": 0, "bytes_out": 0, "error": "" }
+  ]
+}
+```
+
+- **需要 `rag:admin`**，不是 `rag:read`：审计记录每个调用方的身份，比读取数据更敏感。
+- 每条 REST 请求与每次 MCP `tools/call` 都会落一行。
+- `status` 取值：`ok` / `denied` / `error` / `crash`。
+- 过滤参数全部可选；`since` 用 ISO-8601 时间戳，`limit` 上限 1000。
+- **不回传 `detail`**：它可能含调用方数据；审计记录的是"发生了什么"，不是重放请求体。
+- **不记录内容**：从没有对象字节、chunk 文本或图谱描述进入这张表。
+- 该表位于 `RAG_STORE_AUDIT_DATABASE`（容器里是 `/data/audit.sqlite3`）。
+
 ---
 
 ## 6. MCP 接口（兼容适配层）

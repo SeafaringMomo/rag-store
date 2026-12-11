@@ -82,3 +82,30 @@ class AuditLog:
             rows = conn.execute(
                 "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (max(1, limit),))
             return [dict(row) for row in rows]
+
+    def query(self, *, limit: int = 100, status: str = "", tool: str = "",
+              server: str = "", since: str = "") -> list[dict]:
+        """Filtered read for the audit endpoint.
+
+        `detail` is dropped here rather than in the handler: it can carry caller
+        data, and an audit trail exists to record *what happened*, not to replay
+        a request body to whoever holds a token.
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        for column, value in (("status", status), ("tool", tool),
+                              ("server", server)):
+            if value:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if since:
+            clauses.append("created_at >= ?")
+            params.append(since)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(max(1, min(int(limit), 1000)))
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id,created_at,request_id,server,tool,client_id,subject,"
+                "scope,target,status,latency_ms,bytes_in,bytes_out,error "
+                f"FROM audit_log {where}ORDER BY id DESC LIMIT ?", params)
+            return [dict(row) for row in rows]

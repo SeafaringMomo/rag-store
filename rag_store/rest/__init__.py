@@ -36,8 +36,8 @@ from rag_store.object.service import (BucketNotFound, ObjectNotFound, ObjectStor
                                       ObjectTooLarge)
 from rag_store.sdk import metrics, validation
 from rag_store.sdk.audit import AuditLog
-from rag_store.sdk.auth import (SCOPE_READ, SCOPE_WRITE, Caller, ERROR_UNAUTHORIZED,
-                                 caller_from_token)
+from rag_store.sdk.auth import (SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, Caller,
+                                 ERROR_UNAUTHORIZED, caller_from_token)
 from rag_store.sdk.settings import Settings, load_settings
 from rag_store.vector import contracts as vector_contracts
 from rag_store.vector.service import (CollectionNotFound, VectorStore,
@@ -106,6 +106,30 @@ class GraphNodesWrite(BaseModel):
 
 class GraphEdgesWrite(BaseModel):
     edges: list[dict] = Field(min_length=1)
+
+
+class AuditEntry(BaseModel):
+    """One audited call. Deliberately excludes `detail`: it may hold caller data."""
+
+    id: int
+    created_at: str
+    request_id: str = ""
+    server: str = ""
+    tool: str = ""
+    client_id: str = ""
+    subject: str = ""
+    scope: str = ""
+    target: str = ""
+    status: str = ""
+    latency_ms: int = 0
+    bytes_in: int = 0
+    bytes_out: int = 0
+    error: str = ""
+
+
+class AuditPage(BaseModel):
+    count: int = 0
+    entries: list[AuditEntry] = Field(default_factory=list)
 
 
 # ----------------------------------------------------------------- responses
@@ -588,6 +612,25 @@ def routes(settings: Settings | None = None) -> list[Route]:
                    "graph_search", search),
         ]
 
+    def audit_routes() -> list[Route]:
+        async def audit_list(request, c, caller) -> Response:
+            entries = c.audit.query(
+                limit=validation.bounded_limit(
+                    int(request.query_params.get("limit", 100)), maximum=1000),
+                status=request.query_params.get("status", ""),
+                tool=request.query_params.get("tool", ""),
+                server=request.query_params.get("server", ""),
+                since=request.query_params.get("since", ""))
+            return _json(AuditPage.model_validate(
+                {"count": len(entries), "entries": entries}))
+
+        return [
+            # `rag:admin`, not `rag:read`: the trail carries every caller's
+            # identity, which is more than a reader has any business seeing.
+            _route("/audit", ["GET"], SCOPE_ADMIN, "gateway", "audit_list",
+                   audit_list),
+        ]
+
     async def openapi_doc(request: Request, ctx: RestContext, _caller: Caller) -> Response:
         return JSONResponse(openapi(ctx.settings))
 
@@ -602,6 +645,7 @@ def routes(settings: Settings | None = None) -> list[Route]:
         *vector_routes(),
         *object_routes(),
         *graph_routes(),
+        *audit_routes(),
         # Last, so every real route above wins. Without it Starlette answers an
         # unknown `/v1/...` with a `text/plain` "Not Found", and a generated
         # client that calls `.json()` raises instead of reporting the error.
@@ -623,6 +667,7 @@ def openapi(settings: Settings | None = None) -> dict:
     models = [CollectionCreate, ChunksSearchRequest, ChunksWriteRequest,
               ObjectPutRequest, PresignRequest, BucketCreate, BackfillRequest,
               GraphNodesWrite, GraphEdgesWrite, RestHealth, ErrorBody,
+              AuditPage,
               vector_contracts.CollectionList, vector_contracts.CollectionInfo,
               vector_contracts.EnsureCollectionResult, vector_contracts.SearchResult,
               vector_contracts.DocumentChunks, vector_contracts.UpsertResult,
@@ -800,6 +845,20 @@ def openapi(settings: Settings | None = None) -> dict:
                          "schema": {"type": "integer", "default": 20}}],
                     "responses": {"200": ok(graph_contracts.GraphSearchResult),
                                   **errors}}},
+        "/v1/audit": {
+            "get": {"operationId": "audit_list",
+                    "summary": "Audited calls, newest first (requires rag:admin)",
+                    "security": [{"bearer": []}],
+                    "parameters": [
+                        {"name": "limit", "in": "query",
+                         "schema": {"type": "integer", "default": 100,
+                                    "maximum": 1000}},
+                        {"name": "status", "in": "query", "schema": {"type": "string"}},
+                        {"name": "tool", "in": "query", "schema": {"type": "string"}},
+                        {"name": "server", "in": "query", "schema": {"type": "string"}},
+                        {"name": "since", "in": "query",
+                         "schema": {"type": "string", "format": "date-time"}}],
+                    "responses": {"200": ok(AuditPage), **errors}}},
         "/v1/objects/{key}": {
             "put": {"operationId": "object_put", "summary": "Write an object (base64 body)",
                     "security": [{"bearer": []}],

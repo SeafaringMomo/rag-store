@@ -33,6 +33,11 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.24"]
+# The TUI is an operator tool, not part of the service: `textual` and `httpx` are
+# deliberately kept out of the default set so neither the container image nor a
+# library-style install pulls in a terminal framework.
+tui = ["textual>=8,<9", "httpx>=0.27,<1"]
+tui-test = ["rag-store[tui]", "pytest>=8", "pytest-asyncio>=0.24"]
 
 [project.urls]
 Homepage = "https://github.com/SeafaringMomo/rag_store"
@@ -44,13 +49,17 @@ Homepage = "https://github.com/SeafaringMomo/rag_store"
 # deploy an open storage endpoint.
 rag-store = "rag_store.gateway.main:main"
 # `python -m rag_store.gateway.main` works too (guarded in the module).
+# The TUI is a *client* of the gateway: it needs the `[tui]` extra and a
+# `--url`/`RAG_STORE_TUI_URL`; it never imports the backends.
+rag-store-tui = "rag_store.tui.app:main"
 
 # Standard src-less layout: `rag_store/` beside this file is the package, so the
 # repository can be run and tested from its root.
 [tool.setuptools]
 packages = ["rag_store", "rag_store.sdk", "rag_store.vector",
             "rag_store.object", "rag_store.graph", "rag_store.gateway",
-            "rag_store.rest"]
+            "rag_store.rest", "rag_store.tui", "rag_store.tui.screens",
+            "rag_store.tui.widgets"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

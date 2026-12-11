@@ -1,0 +1,250 @@
+/* rag-store TUI. Colours come from Textual's theme so the app follows the
+   terminal's palette instead of fighting it. */
+
+#header-bar {
+    height: 1;
+    padding: 0 1;
+    background: $boost;
+    text-style: bold;
+}
+
+#status-bar {
+    height: 1;
+    padding: 0 1;
+    background: $boost;
+}
+
+.is-error {
+    color: $error;
+    text-style: bold;
+}
+
+.is-warn {
+    color: $warning;
+}
+
+.page-title {
+    padding: 1 1 0 1;
+    text-style: bold;
+}
+
+.page-sub {
+    padding: 0 1 1 1;
+    color: $text-muted;
+}
+
+#dashboard-body {
+    padding: 0 1;
+}
+
+/* The tab body must grow: TabbedContent defaults to its content height, which
+   left the page 2 rows tall. */
+TabbedContent {
+    height: 1fr;
+}
+
+TabPane {
+    height: 1fr;
+}
+
+#dashboard-page {
+    height: 1fr;
+}
+
+#cards {
+    height: auto;
+}
+
+BackendCard {
+    width: 1fr;
+    height: auto;
+    /* A URI is the one line that matters and the one most likely to overflow;
+       wrapping beats truncating it at 29 columns. */
+    min-height: 9;
+    border: round $primary;
+    padding: 0 1;
+    margin: 0 1 1 0;
+}
+
+BackendCard.card-ok {
+    border: round $success;
+}
+
+BackendCard.card-bad {
+    border: round $error;
+}
+
+.card-title {
+    text-style: bold;
+}
+
+.card-status {
+    text-style: bold;
+}
+
+.card-line {
+    color: $text-muted;
+    text-wrap: wrap;
+}
+
+.card-warn {
+    color: $warning;
+    text-style: bold;
+}
+
+.card-error {
+    color: $error;
+}
+
+.card-raw {
+    color: $text-disabled;
+}
+
+/* Login */
+
+#login-box {
+    width: 60;
+    height: auto;
+    border: round $primary;
+    padding: 1 2;
+    margin-top: 4;
+}
+
+.login-title {
+    text-style: bold;
+    padding-bottom: 1;
+}
+
+.login-label {
+    color: $text-muted;
+    padding-top: 1;
+}
+
+#connect {
+    margin-top: 1;
+    width: 100%;
+}
+
+/* ---------------------------------------------------------------- pages */
+
+/* Every page is a Vertical mounted in a TabPane; all of them need 1fr or the
+   tab body collapses to its content height. */
+#vector-page, #object-page, #graph-page, #audit-page {
+    height: 1fr;
+}
+
+/* Master/detail split: the list takes the room, the detail pane is where the
+   selected item's fields and the actions live. */
+#vector-main, #object-main, #graph-main {
+    height: 1fr;
+}
+
+#vector-left, #object-left, #graph-left {
+    width: 45%;
+    min-width: 30;
+    height: 1fr;
+}
+
+#vector-right, #object-right, #graph-right {
+    width: 1fr;
+    height: 1fr;
+}
+
+#vector-left DataTable, #object-left DataTable, #graph-left DataTable {
+    height: 1fr;
+}
+
+#chunks-body, #preview-body, #neighbors-body {
+    height: 1fr;
+}
+
+#chunks, #objects, #entities, #neighbors, #audit-entries {
+    height: 1fr;
+}
+
+/* Toolbars are single-row and their inputs share the width evenly. */
+#vector-actions, #doc-actions, #object-toolbar, #object-actions,
+#graph-toolbar, #graph-actions, #audit-toolbar {
+    height: auto;
+    padding: 0 1;
+}
+
+#vector-actions Input, #doc-actions Input, #graph-toolbar Input,
+#audit-toolbar Input {
+    width: 1fr;
+}
+
+#object-toolbar Input {
+    width: 1fr;
+}
+
+#object-toolbar Select {
+    width: 20;
+}
+
+#audit-toolbar Select {
+    width: 14;
+}
+
+Button {
+    margin: 0 0 0 1;
+}
+
+#collection-detail, #object-detail, #node-detail {
+    padding: 1 1;
+    text-wrap: wrap;
+}
+
+#preview {
+    padding: 0 1;
+    text-wrap: wrap;
+}
+
+#object-status, #graph-status, #audit-summary, #chunks-status {
+    padding: 0 1;
+    color: $text-muted;
+}
+
+#graph-main {
+    height: 1fr;
+}
+
+/* The audit table has seven columns; a narrower one truncates the error text
+   that is the whole point of the page. */
+#audit-body {
+    height: 1fr;
+}
+
+/* Typed-confirmation modal */
+ConfirmDanger {
+    align: center middle;
+    background: $background 60%;
+}
+
+#confirm-box {
+    width: 70;
+    height: auto;
+    border: thick $error;
+    padding: 1 2;
+    background: $surface;
+}
+
+.confirm-title {
+    text-style: bold;
+    color: $error;
+}
+
+.confirm-message {
+    padding: 1 0;
+    text-wrap: wrap;
+}
+
+.confirm-label {
+    color: $text-muted;
+}
+
+#confirm-buttons {
+    height: auto;
+    align-horizontal: right;
+    padding-top: 1;
+}

@@ -241,6 +241,16 @@ def rest_app(monkeypatch, tmp_path):
     vector, objects, graph = FakeVectorStore(), FakeObjectStore(), FakeGraphStore()
     import rag_store.rest as rest
 
+    # Seed the trail so the audit endpoint has something to page through; it is
+    # the same table every routed call writes to.
+    audit = rest.AuditLog(tmp_path / "audit.sqlite3")
+    for server, tool, status in (("object", "object_put", "ok"),
+                                 ("object", "object_get", "error"),
+                                 ("graph", "graph_search", "ok")):
+        audit.record(server=server, tool=tool, status=status, latency_ms=10,
+                     client_id="dev", subject="dev",
+                     error="object does not exist" if status == "error" else "")
+
     def fake_context(settings=None):
         return rest.RestContext(settings=settings or rest.load_settings(),
                                 audit=rest.AuditLog(tmp_path / "audit.sqlite3"),
@@ -587,6 +597,61 @@ def test_collection_drop_returns_404_for_a_missing_collection(rest_app) -> None:
 
     assert response.status_code == 404
     assert response.json()["error"] == "not_found"
+
+
+# ------------------------------------------------------------------ audit
+def test_audit_lists_newest_first(rest_app) -> None:
+    """The operator's question is "what just happened", so newest comes first."""
+    client, *_ = rest_app
+
+    response = client.get("/v1/audit", headers=AUTH)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["count"] == 3
+    assert [e["tool"] for e in body["entries"]] == [
+        "graph_search", "object_get", "object_put"]
+
+
+def test_audit_filters_by_status_and_server(rest_app) -> None:
+    client, *_ = rest_app
+
+    errors = client.get("/v1/audit", headers=AUTH, params={"status": "error"}).json()
+    objects = client.get("/v1/audit", headers=AUTH, params={"server": "object"}).json()
+
+    assert [e["tool"] for e in errors["entries"]] == ["object_get"]
+    assert {e["server"] for e in objects["entries"]} == {"object"}
+
+
+def test_audit_never_returns_the_detail_column(rest_app) -> None:
+    """`detail` can hold caller data; the trail records events, not payloads."""
+    client, *_ = rest_app
+
+    body = client.get("/v1/audit", headers=AUTH).json()
+
+    assert body["entries"]
+    assert all("detail" in entry for entry in body["entries"]) is False
+    assert set(body["entries"][0]) == {
+        "id", "created_at", "request_id", "server", "tool", "client_id",
+        "subject", "scope", "target", "status", "latency_ms", "bytes_in",
+        "bytes_out", "error"}
+
+
+def test_audit_requires_the_admin_scope(rest_app, monkeypatch) -> None:
+    """A read-only token must not be able to enumerate every caller's identity."""
+    import rag_store.rest as rest
+
+    def read_only(_request):
+        return rest.Caller(client_id="reader", subject="reader",
+                           scopes=frozenset({"rag:read"}))
+
+    monkeypatch.setattr(rest, "_caller", read_only)
+    client, *_ = rest_app
+
+    response = client.get("/v1/audit", headers=AUTH)
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "insufficient_scope"
 
 
 
