@@ -85,7 +85,7 @@ removed: a container must not depend on another application's database. The old
 `MCP_*` names are gone; `Settings` reads `RAG_STORE_*` only.
 
 **Settings are read once, at import.** `rag_store.sdk.settings` loads `.env` at
-module import and `McpSettings` is a frozen dataclass, so tests monkeypatch a
+module import and `Settings` is a frozen dataclass, so tests monkeypatch a
 whole settings object rather than individual attributes.
 
 **The audit trail lives in SQLite, never the text.** Every REST request and
@@ -109,8 +109,9 @@ the image. `RAG_STORE_GATEWAY_HOST` must be loopback unless
 `RAG_STORE_ADMIN_PASSWORD`, and an empty password refuses to issue tokens.
 
 A RAG application that uses this service mirrors a few keys in its own `.env`
-(`MCP_AUTH_MODE`, `MCP_DEV_TOKEN`, the host/port, `MCP_MAX_INLINE_KB`); those
-must stay in sync with this file. The application side has not been renamed yet.
+(`RAG_STORE_AUTH_MODE`, `RAG_STORE_DEV_TOKEN`, the host/port,
+`RAG_STORE_MAX_INLINE_KB`); those must stay in sync with this file. The
+workbench (`rag-workbench`, formerly `SimpleRAG`) already uses the same names.
 
 ## Code style
 

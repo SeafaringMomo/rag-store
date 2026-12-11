@@ -136,20 +136,20 @@ GET    /v1/graph/search
 
 ## 被 RAG 应用使用
 
-应用只需要知道**怎么连到网关**：
+应用只需要知道**怎么连到网关**，变量名与本仓库一致：
 
 ```
-MCP_STORAGE_MODE=gateway
-MCP_GATEWAY_URL=              # 留空则用 host:port
-MCP_GATEWAY_HOST=127.0.0.1
-MCP_GATEWAY_PORT=8765
-MCP_AUTH_MODE=dev
-MCP_DEV_TOKEN=<与这里一致>
-MCP_MAX_INLINE_KB=1024
+RAG_STORE_STORAGE_MODE=gateway
+RAG_STORE_PUBLIC_URL=         # 留空则用 host:port
+RAG_STORE_GATEWAY_HOST=127.0.0.1
+RAG_STORE_GATEWAY_PORT=8765
+RAG_STORE_AUTH_MODE=dev
+RAG_STORE_DEV_TOKEN=<与这里一致>
+RAG_STORE_MAX_INLINE_KB=1024
 ```
 
-`MCP_AUTH_MODE`、`MCP_DEV_TOKEN` 与端口在两侧必须一致。应用侧变量名暂未随本
-仓库改名，见 `SimpleRAG` 的 `.env.example`。
+`RAG_STORE_AUTH_MODE`、`RAG_STORE_DEV_TOKEN` 与端口在两侧必须一致。工作台
+（`rag-workbench`，原 `SimpleRAG`）的 `.env.example` 已使用同一组名字。
 
 ## 测试
 
