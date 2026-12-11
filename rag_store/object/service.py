@@ -29,6 +29,21 @@ class ObjectNotFound(ObjectStoreError):
     """The key does not exist in the bucket — a 404, not an upstream failure."""
 
 
+class BucketNotFound(ObjectStoreError):
+    """The bucket does not exist, and a write will not create it — a 404.
+
+    Writes used to call `ensure_bucket`, so a mistyped bucket name silently
+    created a new bucket and scattered objects across one nobody listed. A
+    bucket is now made only by an explicit `bucket_ensure`; a caller that
+    writes to an unknown one is told so.
+    """
+
+    def __init__(self, bucket: str):
+        super().__init__(f"bucket {bucket!r} does not exist; create it first "
+                         "(POST /v1/objects/buckets, or the bucket_ensure tool)")
+        self.bucket = bucket
+
+
 class ObjectTooLarge(ObjectStoreError):
     """The object exists but exceeds the inline ceiling — a 413, not a params error.
 
@@ -53,15 +68,30 @@ def _http_pool(connect: float = 5, read: float = 30, retries: int = 1) -> urllib
                                    status_forcelist=[500, 502, 503, 504]))
 
 
-def _translate(key: str, exc: S3Error, action: str) -> ObjectStoreError:
+def _translate(key: str, exc: S3Error, action: str,
+               bucket: str | None = None) -> ObjectStoreError:
     """Map an S3 failure onto the one the HTTP caller can act on.
 
-    A missing key is the caller's answer (404), not a broken backend (502).
-    Everything else stays an upstream error.
+    A missing key or bucket is the caller's answer (404), not a broken backend
+    (502). Everything else stays an upstream error.
     """
-    if getattr(exc, "code", "") in ("NoSuchKey", "NoSuchObject", "XMinioInvalidObjectName"):
+    code = getattr(exc, "code", "")
+    if code == "NoSuchBucket" and bucket:
+        return BucketNotFound(bucket)
+    if code in ("NoSuchKey", "NoSuchObject", "XMinioInvalidObjectName"):
         return ObjectNotFound(f"object {key} does not exist")
     return ObjectStoreError(f"MinIO {action} failed for {key}: {exc}")
+
+
+def _translate_write(key: str, bucket: str, exc: S3Error) -> ObjectStoreError:
+    """The write path's `_translate`: a missing bucket is a 404 too.
+
+    `_require_bucket` already checked, but the bucket can vanish between the
+    check and the PUT, and MinIO reports that with its own code.
+    """
+    if getattr(exc, "code", "") in ("NoSuchBucket",):
+        return BucketNotFound(bucket)
+    return ObjectStoreError(f"MinIO put failed for {key} in {bucket!r}: {exc}")
 
 
 class ObjectStore:
@@ -95,22 +125,39 @@ class ObjectStore:
     def put_object(self, data: bytes, key: str, content_type: str = "application/octet-stream",
                    bucket: str | None = None) -> dict:
         name = bucket or self.settings.minio_bucket
-        store, _ = self.ensure_bucket(bucket=name)
+        # Deliberately not `ensure_bucket`: creating a bucket is a separate,
+        # explicit act, so a typo in `?bucket=` cannot spawn one.
+        store = self.client()
+        self._require_bucket(store, name)
         try:
             result = store.put_object(name, key, io.BytesIO(data), length=len(data),
                                       content_type=content_type)
         except S3Error as exc:
-            raise ObjectStoreError(f"MinIO put failed for {key}: {exc}") from exc
+            raise _translate_write(key, name, exc) from exc
         logger.info("MinIO object written key=%s bytes=%d", key, len(data))
         return {"bucket": name, "key": key, "size": len(data),
                 "etag": getattr(result, "etag", "") or ""}
+
+    def _require_bucket(self, store: Minio, name: str) -> None:
+        """Refuse a write into a bucket that does not exist.
+
+        One `bucket_exists` call per write; it is a HEAD on the bucket, cheap
+        next to the PUT itself, and it is what turns a silent misplacement
+        into a 404.
+        """
+        try:
+            exists = store.bucket_exists(name)
+        except S3Error as exc:
+            raise ObjectStoreError(f"MinIO bucket check failed for {name!r}: {exc}") from exc
+        if not exists:
+            raise BucketNotFound(name)
 
     def remove_object(self, key: str, bucket: str | None = None) -> dict:
         name = bucket or self.settings.minio_bucket
         try:
             self.client().remove_object(name, key)
         except S3Error as exc:
-            raise ObjectStoreError(f"MinIO remove failed for {key}: {exc}") from exc
+            raise _translate(key, exc, "remove", name) from exc
         logger.info("MinIO object removed key=%s", key)
         return {"bucket": name, "removed": 1, "keys": [key]}
 
@@ -125,7 +172,7 @@ class ObjectStore:
                 store.remove_object(name, entry.object_name)
                 removed.append(entry.object_name)
         except S3Error as exc:
-            raise ObjectStoreError(f"MinIO prefix removal failed for {prefix}: {exc}") from exc
+            raise _translate(prefix, exc, "prefix removal", name) from exc
         logger.info("MinIO prefix removed prefix=%s count=%d", prefix, len(removed))
         return {"bucket": name, "removed": len(removed), "keys": removed}
 
@@ -135,7 +182,7 @@ class ObjectStore:
         try:
             stat = self.client().stat_object(name, key)
         except S3Error as exc:
-            raise _translate(key, exc, "stat") from exc
+            raise _translate(key, exc, "stat", name) from exc
         modified = getattr(stat, "last_modified", None)
         return {"bucket": name, "key": key, "size": int(getattr(stat, "size", 0) or 0),
                 "etag": getattr(stat, "etag", "") or "",
@@ -156,14 +203,14 @@ class ObjectStore:
             try:
                 response = store.get_object(name, key)
             except S3Error as exc:
-                raise _translate(key, exc, "get") from exc
+                raise _translate(key, exc, "get", name) from exc
             try:
                 payload = response.read()
             finally:
                 response.close()
                 response.release_conn()
         except S3Error as exc:
-            raise _translate(key, exc, "get") from exc
+            raise _translate(key, exc, "get", name) from exc
         return {"bucket": name, "key": key, "size": len(payload),
                 "content_type": content_type, "encoding": "base64",
                 "data": base64.b64encode(payload).decode("ascii"), "truncated": False}
@@ -187,7 +234,7 @@ class ObjectStore:
                     "last_modified": modified.isoformat() if isinstance(modified, datetime) else None,
                 })
         except S3Error as exc:
-            raise ObjectStoreError(f"MinIO list failed for prefix {prefix}: {exc}") from exc
+            raise _translate(prefix, exc, "list", name) from exc
         return {"bucket": name, "prefix": prefix, "count": len(objects),
                 "truncated": truncated, "objects": objects}
 
@@ -202,7 +249,7 @@ class ObjectStore:
             else:
                 url = store.presigned_get_object(name, key, expires=ttl)
         except S3Error as exc:
-            raise ObjectStoreError(f"MinIO presign failed for {key}: {exc}") from exc
+            raise _translate(key, exc, "presign", name) from exc
         return {"bucket": name, "key": key, "url": url,
                 "method": method.upper(), "expires_in": int(ttl.total_seconds())}
 
@@ -210,10 +257,13 @@ class ObjectStore:
         endpoint = self.endpoints.minio_endpoint()
         bucket = self.settings.minio_bucket
         try:
-            store, _ = self.ensure_bucket(probe=True)
+            # Read-only on purpose: a health probe must not create a bucket.
+            # It reports whether the configured one already exists instead.
+            store = self.client(probe=True)
+            store.bucket_exists(bucket)
             buckets = [b.name for b in store.list_buckets()]
             return {"status": "connected", "endpoint": endpoint, "bucket": bucket,
-                    "buckets": buckets}
+                    "buckets": buckets, "bucket_ready": bucket in buckets}
         except Exception as exc:
             return {"status": "error", "endpoint": endpoint, "bucket": bucket,
                     "error": str(exc)[:300]}

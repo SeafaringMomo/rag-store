@@ -32,7 +32,8 @@ from starlette.routing import Route
 
 from rag_store.graph import contracts as graph_contracts
 from rag_store.object import contracts as object_contracts
-from rag_store.object.service import ObjectNotFound, ObjectStoreError, ObjectTooLarge
+from rag_store.object.service import (BucketNotFound, ObjectNotFound, ObjectStoreError,
+                                      ObjectTooLarge)
 from rag_store.sdk import metrics, validation
 from rag_store.sdk.audit import AuditLog
 from rag_store.sdk.auth import (SCOPE_READ, SCOPE_WRITE, Caller, ERROR_UNAUTHORIZED,
@@ -225,11 +226,7 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
             _audit(ctx, request, server=server, tool=tool, status=status,
                    started=started, target=target, error=exc.message)
             response = _error(exc.status, exc.error, exc.message, exc.detail)
-        except CollectionNotFound as exc:
-            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_ERROR,
-                   started=started, target=target, error=str(exc))
-            response = _error(404, "not_found", str(exc))
-        except ObjectNotFound as exc:
+        except (CollectionNotFound, ObjectNotFound, BucketNotFound) as exc:
             _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_ERROR,
                    started=started, target=target, error=str(exc))
             response = _error(404, "not_found", str(exc))

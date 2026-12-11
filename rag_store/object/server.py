@@ -152,7 +152,12 @@ def build_server(settings: Settings | None = None,
     # ------------------------------------------------------------ write
     @server.tool()
     def bucket_ensure(bucket: str | None = None) -> contracts.BucketResult:
-        """Create the bucket if it does not exist yet."""
+        """Create the bucket if it does not exist yet.
+
+        The only call that creates a bucket. Every write (object_put, presign_put)
+        requires the bucket to exist already, so a typo in a bucket name fails
+        instead of silently creating a second one.
+        """
         try:
             name = bucket or settings.minio_bucket
             _, created = store.ensure_bucket(bucket=name)
@@ -169,6 +174,10 @@ def build_server(settings: Settings | None = None,
         """Write a small object from a base64 body.
 
         For originals above the inline limit, take presign_put and upload directly.
+
+        The bucket must already exist: a write never creates one, so a mistyped
+        `bucket` fails here instead of scattering objects into a new bucket.
+        Call `bucket_ensure` first when the bucket is genuinely new.
         """
         try:
             if encoding != "base64":
@@ -217,7 +226,11 @@ def build_server(settings: Settings | None = None,
     @server.tool()
     def presign_put(key: str, bucket: str | None = None,
                     expires_in: int | None = None) -> contracts.PresignResult:
-        """One-time URL to upload an object directly to MinIO."""
+        """One-time URL to upload an object directly to MinIO.
+
+        The bucket must already exist (see `bucket_ensure`); a presigned PUT to
+        a missing bucket would otherwise fail at MinIO with an opaque error.
+        """
         try:
             ttl = _ttl(expires_in)
             payload = store.presign(validation.object_key(key), "PUT", bucket, ttl)

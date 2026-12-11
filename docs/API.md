@@ -96,7 +96,7 @@ WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://<host
 | --- | --- | --- |
 | `401` | `invalid_token` | 无 token，或 token 无效/过期 |
 | `403` | `insufficient_scope` | token 缺少所需 scope |
-| `404` | `not_found` | 未知路径，或目标实体/对象不存在 |
+| `404` | `not_found` | 未知路径，或目标实体/对象/bucket/集合不存在 |
 | `413` | `payload_too_large` | 对象超过内联上限，改用预签名 GET |
 | `422` | `invalid_request` | 参数不合法（含向量维度不符、key 非法、长度不符） |
 | `502` | `upstream_error` | 后端不可达或后端自身报错 |
@@ -243,7 +243,8 @@ GET /v1/health          # rag:read
   "vector": { "status": "connected", "uri": "http://milvus:19530",
               "database": "default", "collections": ["docs"], "error": null },
   "object": { "status": "connected", "endpoint": "minio:9000",
-              "bucket": "documents", "buckets": ["documents"], "error": null },
+              "bucket": "documents", "bucket_ready": true,
+              "buckets": ["documents"], "error": null },
   "graph":  { "status": "connected", "uri": "bolt://neo4j:7687",
               "database": "neo4j", "workspace": "base",
               "node_count": 120, "edge_count": 340, "error": null }
@@ -251,7 +252,8 @@ GET /v1/health          # rag:read
 ```
 
 整体 `status` 只有在三个后端都连通时才是 `connected`。单个后端不可达仍返回
-`200`，在对应字段给出 `error`，运维据此定位是哪一个。
+`200`，在对应字段给出 `error`，运维据此定位是哪一个。`object.bucket_ready`
+表示配置的 bucket 是否已存在——健康检查只读，不会替你创建它。
 
 另有 `GET /healthz`（免鉴权，仅网关自身存活与配置）和 `GET /metrics`（Prometheus）。
 
@@ -423,7 +425,8 @@ POST /v1/vector/collections/docs/chunks/backfill
 
 `key` 可含 `/`，允许中文、空格等真实文件名（规则见 4.3）。**`?bucket=` 在包括
 `PUT` 在内的每一个对象路由上都生效**；缺省用 `MINIO_BUCKET`，响应体里的
-`bucket` 字段就是实际写入/读取的 bucket，可以据此核对。
+`bucket` 字段就是实际写入/读取的 bucket，可以据此核对。**写入不会创建 bucket**：
+目标 bucket 不存在时返回 `404`，需先调用 `POST /v1/objects/buckets`（见下）。
 
 写入：
 
@@ -464,7 +467,21 @@ POST /v1/objects/documents/d1/a.pdf/presign
 
 `expires_in` 范围 60–604800 秒，缺省用 `RAG_STORE_PRESIGN_TTL`。
 
-确保 bucket：
+**写操作不会创建 bucket。** `PUT /v1/objects/{key}?bucket=` 与
+`POST /v1/objects/{key}/presign`（`method=PUT`）都要求目标 bucket 已存在；
+写一个不存在的 bucket（包括缺省 bucket 尚未创建时）返回 `404 not_found`，
+消息里指出是哪个 bucket：
+
+```json
+{ "error": "not_found",
+  "message": "bucket 'typo-bucket' does not exist; create it first (POST /v1/objects/buckets, or the bucket_ensure tool)",
+  "detail": null }
+```
+
+这是有意的：写操作若自动建 bucket，一个手误的 `?bucket=` 就会静默建出一个新
+bucket，对象散落在没人列举的地方。新建 bucket 只能显式调用 `bucket_ensure`。
+
+确保 bucket（**唯一**能创建 bucket 的调用）：
 
 ```json
 POST /v1/objects/buckets

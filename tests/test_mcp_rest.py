@@ -92,10 +92,14 @@ class FakeObjectStore:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
         self.last_bucket: str | None = None
+        # Buckets exist only once `BucketNotFound`'s gate is satisfied: a write
+        # must not create one, so `put_object` checks this set rather than
+        # calling anything that could.
+        self.buckets: set[str] = {"test-documents", "other-bucket"}
 
     def health(self) -> dict:
         return {"status": "connected", "endpoint": "fake:9000", "bucket": "test-documents",
-                "buckets": ["test-documents"]}
+                "buckets": sorted(self.buckets)}
 
     def list_objects(self, prefix="", bucket=None, limit=1000) -> dict:
         items = [{"key": k, "size": len(v), "etag": "e", "last_modified": None}
@@ -104,9 +108,14 @@ class FakeObjectStore:
                 "count": len(items), "truncated": False, "objects": items}
 
     def put_object(self, data, key, content_type="application/octet-stream", bucket=None) -> dict:
+        from rag_store.object.service import BucketNotFound
+
+        name = bucket or "test-documents"
+        if name not in self.buckets:
+            raise BucketNotFound(name)
         self.last_bucket = bucket
         self.objects[key] = data
-        return {"bucket": bucket or "test-documents", "key": key, "size": len(data),
+        return {"bucket": name, "key": key, "size": len(data),
                 "etag": "e"}
 
     def get_object(self, key, bucket=None, max_bytes=None) -> dict:
@@ -444,6 +453,40 @@ def test_object_put_honours_the_bucket_parameter(rest_app) -> None:
     into the default bucket and the response still named the bucket it asked
     for. The write must land where the caller said.
     """
+    client, _vector, objects, _graph = rest_app
+
+    response = client.put("/v1/objects/probe/x.txt?bucket=other-bucket", headers=AUTH,
+                          json={"data": base64.b64encode(b"hi").decode()})
+
+    assert response.status_code == 200
+    assert response.json()["bucket"] == "other-bucket"
+    assert objects.last_bucket == "other-bucket"
+
+
+def test_object_put_into_a_missing_bucket_is_404_and_creates_nothing(rest_app) -> None:
+    """A write never creates a bucket.
+
+    Writes used to call `ensure_bucket`, so a mistyped `?bucket=` silently
+    created a new bucket and scattered objects into one nobody listed. The
+    write must be refused, and the bucket list must be unchanged.
+    """
+    client, _vector, objects, _graph = rest_app
+    before = set(objects.buckets)
+
+    response = client.put("/v1/objects/probe/x.txt?bucket=typo-bucket", headers=AUTH,
+                          json={"data": base64.b64encode(b"hi").decode()})
+
+    assert response.status_code == 404
+    body = response.json()
+    assert body["error"] == "not_found"
+    assert "typo-bucket" in body["message"]
+    assert "does not exist" in body["message"]
+    assert set(objects.buckets) == before
+    assert "probe/x.txt" not in objects.objects
+
+
+def test_object_put_into_an_existing_bucket_still_works(rest_app) -> None:
+    """The gate must not break the normal path."""
     client, _vector, objects, _graph = rest_app
 
     response = client.put("/v1/objects/probe/x.txt?bucket=other-bucket", headers=AUTH,

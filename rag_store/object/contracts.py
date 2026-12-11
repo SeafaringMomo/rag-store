@@ -10,6 +10,8 @@ class ObjectHealth(BaseModel):
     status: Literal["connected", "error"]
     endpoint: str = ""
     bucket: str = ""
+    bucket_ready: bool = False
+    """Whether the configured bucket exists. A health probe never creates it."""
     buckets: list[str] = Field(default_factory=list)
     error: str | None = None
 
