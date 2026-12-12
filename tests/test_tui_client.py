@@ -26,11 +26,11 @@ def run(coro):
 
 # ------------------------------------------------------------- connection
 def test_connection_normalises_a_bare_host() -> None:
-    """`127.0.0.1:1578` is what people type; it must become a URL."""
-    connection = Connection(url="127.0.0.1:1578/")
+    """`127.0.0.1:8765` is what people type; it must become a URL."""
+    connection = Connection(url="127.0.0.1:8765/")
 
-    assert connection.url == "http://127.0.0.1:1578"
-    assert connection.api == "http://127.0.0.1:1578/v1"
+    assert connection.url == "http://127.0.0.1:8765"
+    assert connection.api == "http://127.0.0.1:8765/v1"
 
 
 def test_connection_prefers_flags_over_the_environment(monkeypatch) -> None:
@@ -48,7 +48,9 @@ def test_connection_ignores_the_gateway_bind_variables(monkeypatch) -> None:
     Using it as a connect address would be wrong; the design says so explicitly.
     """
     monkeypatch.setenv("RAG_STORE_GATEWAY_HOST", "0.0.0.0")
-    monkeypatch.setenv("RAG_STORE_GATEWAY_PORT", "1578")
+    # Deliberately not the default port: if the TUI read this variable at all,
+    # using 8765 here would let a broken implementation still look correct.
+    monkeypatch.setenv("RAG_STORE_GATEWAY_PORT", "9999")
     monkeypatch.delenv("RAG_STORE_TUI_URL", raising=False)
 
     assert Connection.from_env().url == ""
@@ -180,7 +182,7 @@ def test_a_non_json_error_body_still_maps_by_status() -> None:
         return httpx.Response(502, text="<html>bad gateway</html>")
 
     async def go():
-        client = StoreClient(Connection(url="http://127.0.0.1:1578", token=""),
+        client = StoreClient(Connection(url="http://127.0.0.1:8765", token=""),
                              transport=httpx.MockTransport(plain))
         try:
             return await client.health()

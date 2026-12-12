@@ -13,7 +13,7 @@ import httpx
 
 HEALTH_OK: dict[str, Any] = {
     "status": "connected", "gateway": "rag-store", "version": "0.2.0",
-    "auth_mode": "dev", "rest_base": "http://127.0.0.1:1578/v1",
+    "auth_mode": "dev", "rest_base": "http://127.0.0.1:8765/v1",
     "vector": {"status": "connected", "uri": "http://milvus:19530",
                "database": "default", "collections": ["docs"]},
     "object": {"status": "connected", "endpoint": "minio:9000",
@@ -27,8 +27,8 @@ HEALTH_OK: dict[str, Any] = {
 HEALTHZ_OK: dict[str, Any] = {
     "status": "ok", "service": "rag-store", "version": "0.2.0",
     "auth_mode": "dev",
-    "protocols": {"rest": "http://127.0.0.1:1578/v1", "mcp": None},
-    "issuer": "http://127.0.0.1:1578",
+    "protocols": {"rest": "http://127.0.0.1:8765/v1", "mcp": None},
+    "issuer": "http://127.0.0.1:8765",
 }
 
 
@@ -79,5 +79,5 @@ class FakeGateway:
 def make_client(fake: FakeGateway):
     from rag_store.tui.client import Connection, StoreClient
 
-    return StoreClient(Connection(url="http://127.0.0.1:1578", token="t0ken"),
+    return StoreClient(Connection(url="http://127.0.0.1:8765", token="t0ken"),
                        transport=fake.transport)

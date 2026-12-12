@@ -23,7 +23,7 @@ from rag_store.tui.widgets.cards import BackendCard  # noqa: E402
 
 
 def make_app(fake: FakeGateway, *, token: str = "t0ken") -> StoreTUI:
-    return StoreTUI(Connection(url="http://127.0.0.1:1578", token=token),
+    return StoreTUI(Connection(url="http://127.0.0.1:8765", token=token),
                     transport=fake.transport)
 
 
@@ -59,7 +59,7 @@ def test_login_screen_shows_both_fields() -> None:
         async with app.run_test() as pilot:
             await pilot.pause()
             assert isinstance(app.screen, LoginScreen)
-            assert app.screen.query_one("#url").value == "http://127.0.0.1:1578"
+            assert app.screen.query_one("#url").value == "http://127.0.0.1:8765"
             return app
 
     asyncio.run(go())

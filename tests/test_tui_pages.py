@@ -20,7 +20,7 @@ def app_for(fake: FakeGateway, **kwargs):
     from rag_store.tui.app import StoreTUI
     from rag_store.tui.client import Connection
 
-    return StoreTUI(Connection(url="http://127.0.0.1:1578", token="t0ken"),
+    return StoreTUI(Connection(url="http://127.0.0.1:8765", token="t0ken"),
                     transport=fake.transport, **kwargs)
 
 

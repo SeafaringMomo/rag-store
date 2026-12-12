@@ -48,7 +48,7 @@ class LoginScreen(Screen):
             with Vertical(id="login-box"):
                 yield Label("rag-store TUI", classes="login-title")
                 yield Label("网关地址", classes="login-label")
-                yield Input(placeholder="http://127.0.0.1:1578", id="url")
+                yield Input(placeholder="http://127.0.0.1:8765", id="url")
                 yield Label("访问 token", classes="login-label")
                 yield Input(placeholder="RAG_STORE_DEV_TOKEN", password=True, id="token")
                 yield Static("", id="login-status")
@@ -302,7 +302,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         prog="rag-store-tui",
         description="Terminal client for the rag-store gateway (REST /v1).")
-    parser.add_argument("--url", default="", help="网关地址，如 http://127.0.0.1:1578")
+    parser.add_argument("--url", default="", help="网关地址，如 http://127.0.0.1:8765")
     parser.add_argument("--token", default="", help="访问 token（也可用 RAG_STORE_TUI_TOKEN）")
     args = parser.parse_args()
 

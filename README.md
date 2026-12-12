@@ -157,7 +157,7 @@ RAG_STORE_MAX_INLINE_KB=1024
 
 ```bash
 uv pip install -e '.[tui]' --python .venv/bin/python
-.venv/bin/rag-store-tui --url http://127.0.0.1:1578     # 或 RAG_STORE_TUI_URL
+.venv/bin/rag-store-tui --url http://127.0.0.1:8765     # 或 RAG_STORE_TUI_URL
 ```
 
 认证与 REST 相同（`RAG_STORE_TUI_TOKEN` 或登录屏输入）。五个页面：
