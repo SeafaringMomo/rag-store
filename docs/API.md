@@ -207,13 +207,28 @@ blob = base64.b64encode(np.asarray(vec, dtype="<f4").tobytes()).decode()
 **对象 key 遵循 S3 的规则，不是 ASCII 白名单。** 中文、空格、括号、`#`、`&`
 等真实文件名都合法，`documents/d1/报告 (v2).pdf` 可以直接作为 key。被拒绝的只有：
 
-- 空字符串，或长度超过 1024 字符；
+- 空字符串，或**编码后超过 1024 字节**；
+- 任一 `/` 分段**编码后超过 255 字节**（S3/MinIO 的硬限制）；
 - 以 `/` 开头；
 - 含 `.` 或 `..` 路径段（防路径穿越）；
 - 含控制字符（`U+0000`–`U+001F`、`U+007F`）——它们在日志里不可见。
 
-客户端仍需按 URL 规则对 key 做百分号编码（`#`、空格等不是路径里的合法裸字符），
-网关会解码回原文件名，因此下载时 `Content-Disposition` 能还原原始名字。
+**两个上限都按 UTF-8 字节数算，不是字符数。** 一个 300 字的中文文件名是 900
+字节，超了单段 255 字节的限制，会被拒。ASCII 名字大约等于字符数，中文名字
+一个字符占 3 字节。
+
+**REST 与 MCP 对百分号编码的处理不同**，客户端必须知道：
+
+| 入口 | `报告.md` 应传什么 | 网关存什么 |
+| --- | --- | --- |
+| REST `PUT /v1/objects/{key}` | `%E6%8A%A5%E5%91%8A.md`（URL 编码） | `报告.md` |
+| MCP `object_put` | `报告.md`（原样，**不要编码**） | `报告.md` |
+
+REST 的路径参数由框架解码一次，所以**必须**按 URL 规则编码（`#`、空格、`%`
+本身都不是路径里的合法裸字符）。MCP 的参数是 JSON 字符串，网关**原样使用**：
+传 `%E6%8A%A5...` 进去，MinIO 里看到的就是字面量 `%E6%8A%A5...`。
+
+下载时 `Content-Disposition` 由 REST 侧还原原始名字；MCP 侧没有这层还原。
 
 ### 4.4 幂等性
 
@@ -491,6 +506,18 @@ POST /v1/objects/buckets
 ```json
 { "bucket": "documents", "created": false }
 ```
+
+`bucket` 也可以放在查询串里（`POST /v1/objects/buckets?bucket=documents`），与
+其它对象路由一致；body 和查询串同时给出且不一致时返回 `422`，不会替你挑一个。
+
+**没有删除 bucket 的路由。** `/v1/objects/buckets/<name>` 是 bucket 管理的保留
+命名空间，`DELETE`/`PUT`/`GET` 落在它上面返回 `400 invalid_request` 并说明原因
+——这几个路径**不会**被当成 key `buckets/<name>` 处理。要清空一个 bucket，按
+前缀删：`DELETE /v1/objects?prefix=&bucket=`。
+
+删除单个对象时 `removed` 反映**实际**结果：key 不存在返回 `200` 且
+`{"removed": 0, "keys": []}`，不谎报 1。S3 的删除本身是幂等的，网关多查一次
+stat 只为把答案说准。
 
 按前缀删除（转换产物清理）：
 

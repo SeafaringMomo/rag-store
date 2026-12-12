@@ -6,6 +6,14 @@ backends over REST and MCP exposes a single `/metrics` endpoint covering all.
 from __future__ import annotations
 
 from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST
+
+# `render()` calls `generate_latest`, which emits the Prometheus text format, not
+# OpenMetrics — so the plain-content-type constant is the matching one. Declaring
+# the OpenMetrics type would make scrapers look for a `# EOF` the body lacks.
+# `main.py` read a `CONTENT_TYPE` that was never defined here, so `/metrics`
+# raised AttributeError and answered 500.
+CONTENT_TYPE = CONTENT_TYPE_LATEST
 
 # Own registry: importing this module never pollutes the default one, and tests
 # can construct counters repeatedly without duplicate-registration errors.

@@ -132,8 +132,18 @@ class FakeObjectStore:
                 "etag": "e", "content_type": "text/plain", "last_modified": None}
 
     def remove_object(self, key, bucket=None) -> dict:
-        self.objects.pop(key, None)
-        return {"bucket": bucket or "test-documents", "removed": 1, "keys": [key]}
+        # Mirrors the real store: a missing key reports 0, not a hopeful 1.
+        existed = self.objects.pop(key, None) is not None
+        return {"bucket": bucket or "test-documents",
+                "removed": 1 if existed else 0,
+                "keys": [key] if existed else []}
+
+    def ensure_bucket(self, bucket=None) -> tuple[dict, bool]:
+        """Returns (bucket info, created) — the store's own contract."""
+        name = bucket or "test-documents"
+        created = name not in self.buckets
+        self.buckets.add(name)
+        return {"bucket": name, "created": created}, created
 
 
 class FakeGraphStore:
@@ -652,6 +662,157 @@ def test_audit_requires_the_admin_scope(rest_app, monkeypatch) -> None:
 
     assert response.status_code == 403
     assert response.json()["error"] == "insufficient_scope"
+
+
+# ------------------------------------------------- C1: key limits by bytes
+def test_a_key_over_the_segment_byte_limit_is_rejected() -> None:
+    """300 Chinese characters is 900 bytes: under 1024 chars, over 255 bytes.
+
+    Counting characters let this through to MinIO, which rejected it with a
+    message that echoed the whole key.
+    """
+    from rag_store.sdk import validation
+
+    with pytest.raises(validation.ValidationFailure) as caught:
+        validation.object_key("报" * 300)
+
+    assert "255 bytes" in str(caught.value)
+
+
+def test_each_key_segment_is_measured_in_bytes() -> None:
+    from rag_store.sdk import validation
+
+    assert validation.object_key("a" * 255) == "a" * 255
+    assert validation.object_key("报" * 85) == "报" * 85      # 255 bytes exactly
+    with pytest.raises(validation.ValidationFailure):
+        validation.object_key("报" * 86)                      # 258 bytes
+
+
+def test_a_short_chinese_key_is_still_accepted() -> None:
+    """The byte limit must not become an ASCII-only rule by the back door."""
+    from rag_store.sdk import validation
+
+    assert validation.object_key("documents/报告 (v2).pdf") == "documents/报告 (v2).pdf"
+
+
+# --------------------------------------------------------- C3: removed count
+def test_deleting_a_missing_key_reports_zero_removed(rest_app) -> None:
+    """`removed: 1` for a typo told the caller an object was gone when none was."""
+    client, *_ = rest_app
+
+    response = client.delete("/v1/objects/documents/nope.md", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json()["removed"] == 0
+    assert response.json()["keys"] == []
+
+
+def test_deleting_an_existing_key_reports_one_removed(rest_app) -> None:
+    client, _, objects, _ = rest_app
+    client.put("/v1/objects/documents/gone.md", headers=AUTH,
+               json={"data": base64.b64encode(b"x").decode()})
+
+    response = client.delete("/v1/objects/documents/gone.md", headers=AUTH)
+
+    assert response.json()["removed"] == 1
+    assert response.json()["keys"] == ["documents/gone.md"]
+
+
+# --------------------------------------------- C4: the buckets namespace
+def test_deleting_the_buckets_path_is_refused_not_treated_as_a_key(rest_app) -> None:
+    """It answered 200 with `removed: 1`, so a caller believed a bucket was gone."""
+    client, _, objects, _ = rest_app
+
+    response = client.delete("/v1/objects/buckets/test-documents", headers=AUTH)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_request"
+    assert "bucket" in response.json()["message"].lower()
+    # Nothing was removed, and the reserved key was never touched.
+    assert objects.objects == {}
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "PUT", "DELETE"])
+def test_every_object_method_refuses_the_buckets_namespace(rest_app, method) -> None:
+    client, *_ = rest_app
+    kwargs = {"json": {"data": base64.b64encode(b"x").decode()}} if method == "PUT" else {}
+
+    response = client.request(method, "/v1/objects/buckets/whatever",
+                              headers=AUTH, **kwargs)
+
+    # HEAD carries no body by definition, so only its status is assertable.
+    assert response.status_code == 400
+    if method != "HEAD":
+        assert response.json()["error"] == "invalid_request"
+
+
+# ------------------------------------------- C5: bucket query parameter
+def test_ensure_bucket_honours_the_query_parameter(rest_app) -> None:
+    """It silently answered for the default bucket instead."""
+    client, _, objects, _ = rest_app
+
+    response = client.post("/v1/objects/buckets?bucket=from-query", headers=AUTH, json={})
+
+    assert response.status_code == 200
+    assert response.json()["bucket"] == "from-query"
+
+
+def test_ensure_bucket_rejects_a_query_body_disagreement(rest_app) -> None:
+    client, *_ = rest_app
+
+    response = client.post("/v1/objects/buckets?bucket=query-one", headers=AUTH,
+                           json={"bucket": "body-one"})
+
+    assert response.status_code == 422
+    assert "mismatch" in response.json()["message"]
+
+
+# ------------------------------------------------------------- C6: /metrics
+def test_metrics_endpoint_serves_the_prometheus_text_format(rest_app) -> None:
+    """`metrics.CONTENT_TYPE` did not exist, so `/metrics` answered 500."""
+    client, *_ = rest_app
+
+    response = client.get("/metrics")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert b"rag_store_" in response.content
+
+
+def test_metrics_content_type_matches_what_render_emits() -> None:
+    """Declaring OpenMetrics while emitting the text format breaks scrapers."""
+    from rag_store.sdk import metrics
+
+    assert metrics.CONTENT_TYPE.startswith("text/plain")
+    # `generate_latest` has no `# EOF` terminator, which OpenMetrics requires.
+    assert not metrics.render().rstrip().endswith(b"# EOF")
+
+
+# ------------------------------------------------------- audit byte columns
+def test_audit_records_the_response_size(rest_app) -> None:
+    """`bytes_out` was always 0 because the error paths audited before the
+    response existed."""
+    client, *_ = rest_app
+    client.get("/v1/vector/collections", headers=AUTH)
+
+    entries = client.get("/v1/audit", headers=AUTH,
+                         params={"tool": "collections_list"}).json()["entries"]
+
+    assert entries
+    assert entries[0]["bytes_out"] > 0
+
+
+def test_audit_records_the_request_body_size(rest_app) -> None:
+    client, *_ = rest_app
+    payload = base64.b64encode(b"hello").decode()
+    client.put("/v1/objects/documents/sized.md", headers=AUTH,
+               json={"data": payload})
+
+    entries = client.get("/v1/audit", headers=AUTH,
+                         params={"tool": "object_put"}).json()["entries"]
+
+    assert entries
+    assert entries[0]["bytes_in"] > 0
 
 
 

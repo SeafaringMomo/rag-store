@@ -25,6 +25,11 @@ TModel = TypeVar("TModel", bound=BaseModel)
 COLLECTION_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,254}$")
 DOCUMENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 OBJECT_KEY_MAX_LENGTH = 1024
+# S3/MinIO cap a single path segment at 255 *bytes*. The gateway used to count
+# characters, so 300 Chinese characters (900 bytes) passed here and then failed
+# inside MinIO with a message that echoed the whole key.
+OBJECT_KEY_MAX_BYTES = 1024
+OBJECT_KEY_SEGMENT_MAX_BYTES = 255
 VECTOR_ENCODINGS = ("f32_base64", "f32_list")
 
 # What an object key may not carry, whatever else it says. S3 itself stores any
@@ -33,9 +38,12 @@ VECTOR_ENCODINGS = ("f32_base64", "f32_list")
 # merely unusual. Control characters are rejected because they are invisible in
 # a log line and a console listing.
 _OBJECT_KEY_FORBIDDEN = frozenset(chr(code) for code in range(0x20)) | {"\x7f"}
-_OBJECT_KEY_REASONS = ("key must not be empty", "key must not exceed 1024 characters",
-                       "key must not start with '/'", "key must not contain '.' or '..' "
-                       "path segments", "key must not contain control characters")
+_OBJECT_KEY_REASONS = ("key must not be empty",
+                       "key must not exceed 1024 bytes",
+                       "key must not start with '/'",
+                       "key must not contain '.' or '..' path segments",
+                       "key must not contain control characters",
+                       "each key path segment must not exceed 255 bytes")
 
 
 
@@ -67,7 +75,9 @@ def _object_key_problem(key: str) -> str:
     """
     if not key:
         return _OBJECT_KEY_REASONS[0]
-    if len(key) > OBJECT_KEY_MAX_LENGTH:
+    # Byte length, not character count: MinIO's limits are on bytes, so a
+    # multibyte name must be measured the way the backend measures it.
+    if len(key.encode("utf-8")) > OBJECT_KEY_MAX_BYTES:
         return _OBJECT_KEY_REASONS[1]
     if key.startswith("/"):
         return _OBJECT_KEY_REASONS[2]
@@ -75,6 +85,9 @@ def _object_key_problem(key: str) -> str:
         return _OBJECT_KEY_REASONS[3]
     if any(ch in _OBJECT_KEY_FORBIDDEN for ch in key):
         return _OBJECT_KEY_REASONS[4]
+    if any(len(part.encode("utf-8")) > OBJECT_KEY_SEGMENT_MAX_BYTES
+           for part in key.split("/")):
+        return _OBJECT_KEY_REASONS[5]
     return ""
 
 

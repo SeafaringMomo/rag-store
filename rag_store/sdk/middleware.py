@@ -47,8 +47,12 @@ class AuditMiddleware:
 
         started = time.perf_counter()
         status, error = metrics.STATUS_OK, ""
+        bytes_out = 0
         try:
             result: HandlerResult = await call_next(ctx)
+            # Measured before returning: the size of what the caller receives is
+            # the only answer to "how much did this call cost to serve".
+            bytes_out = _size(result)
             # The SDK converts an anticipated `ToolError` into a successful
             # result carrying `is_error=True` rather than raising, so the
             # failure has to be read off the result itself.
@@ -77,7 +81,7 @@ class AuditMiddleware:
                 request_id=str(ctx.request_id) if ctx.request_id is not None else "",
                 client_id=caller.client_id, subject=caller.subject,
                 scope=caller.scope_text, target=_target(arguments),
-                bytes_in=_size(arguments), error=error)
+                bytes_in=_size(arguments), bytes_out=bytes_out, error=error)
 
 
 def _is_error(result: Any) -> bool:

@@ -153,9 +153,25 @@ class ObjectStore:
             raise BucketNotFound(name)
 
     def remove_object(self, key: str, bucket: str | None = None) -> dict:
+        """Delete one key, reporting whether anything was actually there.
+
+        S3 `remove_object` is idempotent and succeeds on a missing key, so the
+        old `removed: 1` was a lie for every typo: a caller deleting a
+        mis-spelled key saw success and believed the object was gone, or worse,
+        believed a *delete* had confirmed the key existed. One extra stat costs
+        a round trip and makes the answer true.
+        """
         name = bucket or self.settings.minio_bucket
+        store = self.client()
         try:
-            self.client().remove_object(name, key)
+            store.stat_object(name, key)
+        except S3Error as exc:
+            if getattr(exc, "code", "") in ("NoSuchKey", "NoSuchObject",
+                                            "XMinioInvalidObjectName"):
+                return {"bucket": name, "removed": 0, "keys": []}
+            raise _translate(key, exc, "remove", name) from exc
+        try:
+            store.remove_object(name, key)
         except S3Error as exc:
             raise _translate(key, exc, "remove", name) from exc
         logger.info("MinIO object removed key=%s", key)

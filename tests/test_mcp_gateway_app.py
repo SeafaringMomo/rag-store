@@ -24,6 +24,11 @@ from rag_store.sdk.settings import Settings
 def settings_for(tmp_path: Path, **overrides) -> Settings:
     base = dict(
         gateway_host="127.0.0.1", gateway_port=8765, public_url="",
+        # Stated explicitly rather than left to the environment: `Settings`
+        # reads `.env` at import, so a checkout with this set to true turned
+        # `test_non_loopback_bind_is_refused` red for reasons invisible in the
+        # test itself. A test of the safety gate must own its inputs.
+        allow_public_bind=False,
         auth_mode="dev", dev_token="test-token",
         dev_scopes="rag:read,rag:write,rag:admin", admin_password="s3cret",
         access_token_ttl=3600, refresh_token_ttl=3600,

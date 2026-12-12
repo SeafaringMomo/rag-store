@@ -192,10 +192,58 @@ def _require(caller: Caller, scope: str) -> None:
                         f"{scope} is required")
 
 
+def _reject_bucket_shaped_key(key: str, method: str) -> None:
+    """Refuse to treat `/v1/objects/buckets/<name>` as an object key.
+
+    `DELETE /v1/objects/buckets/mybucket` looks like a bucket delete and was
+    answered as a *successful key delete* of the literal key `buckets/mybucket`
+    — reporting `removed: 1` for an object that usually does not exist. The
+    caller walked away believing a bucket was gone. Buckets are managed by
+    `POST /v1/objects/buckets`; there is no bucket-delete route, so say that
+    instead of silently doing something else.
+    """
+    if key == "buckets" or key.startswith("buckets/"):
+        raise RestError(
+            400, "invalid_request",
+            f"{method} /v1/objects/buckets/<name> is not a bucket operation; "
+            "that path is the bucket-management namespace. No bucket-delete "
+            "route exists — delete the keys instead (DELETE /v1/objects?prefix=).",
+            detail={"path": "/v1/objects/buckets", "key": key})
+
+
 async def _has_body(request: Request) -> bool:
     """True when the request carries a body; lets a POST body be optional."""
     body = await request.body()
+    # Cached so the audit row can report it without re-reading the stream.
+    request.scope["_body_bytes"] = body
     return bool(body.strip())
+
+
+def _request_size(request: Request) -> int:
+    """The request body size, from the header rather than the stream.
+
+    Reading `request.body()` here would consume a stream a handler may not have
+    touched yet; `Content-Length` is what the caller actually sent, which is the
+    number the audit row is meant to record.
+    """
+    raw = request.headers.get("content-length")
+    if raw and raw.isdigit():
+        return int(raw)
+    cached = request.scope.get("_body_bytes")
+    return len(cached) if isinstance(cached, (bytes, bytearray)) else 0
+
+
+def _response_size(response: Response | None) -> int:
+    """The wire size of a response, or 0 when it is not knowable.
+
+    A streaming response has no `body` until it is consumed, and a presigned
+    download never crosses the gateway at all — 0 is the honest answer there,
+    not a bug.
+    """
+    if response is None:
+        return 0
+    body = getattr(response, "body", None)
+    return len(body) if isinstance(body, (bytes, bytearray)) else 0
 
 
 async def _body(request: Request, model: type[BaseModel]) -> BaseModel:
@@ -213,7 +261,8 @@ async def _body(request: Request, model: type[BaseModel]) -> BaseModel:
 
 
 def _audit(ctx: RestContext, request: Request, *, server: str, tool: str,
-           status: str, started: float, target: str = "", error: str = "") -> None:
+           status: str, started: float, target: str = "", error: str = "",
+           response: Response | None = None) -> None:
     import time
 
     caller = _caller(request)
@@ -223,7 +272,9 @@ def _audit(ctx: RestContext, request: Request, *, server: str, tool: str,
     ctx.audit.record(server=server, tool=tool, status=status, latency_ms=elapsed_ms,
                      request_id=request.headers.get("x-request-id", ""),
                      client_id=caller.client_id, subject=caller.subject,
-                     scope=caller.scope_text, target=target, error=error)
+                     scope=caller.scope_text, target=target, error=error,
+                     bytes_in=_request_size(request),
+                     bytes_out=_response_size(response))
 
 
 def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
@@ -241,38 +292,35 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
         ctx: RestContext = request.app.state.rest
         caller = _caller(request)
         target = request.path_params.get("key") or request.path_params.get("document_id") or ""
+        status, error = metrics.STATUS_OK, ""
         try:
             _require(caller, scope)
             response = await handler(request, ctx, caller)
         except RestError as exc:
             status = (metrics.STATUS_DENIED if exc.status == 403
                       else metrics.STATUS_ERROR)
-            _audit(ctx, request, server=server, tool=tool, status=status,
-                   started=started, target=target, error=exc.message)
+            error = exc.message
             response = _error(exc.status, exc.error, exc.message, exc.detail)
         except (CollectionNotFound, ObjectNotFound, BucketNotFound) as exc:
-            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_ERROR,
-                   started=started, target=target, error=str(exc))
+            status, error = metrics.STATUS_ERROR, str(exc)
             response = _error(404, "not_found", str(exc))
         except ObjectTooLarge as exc:
-            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_ERROR,
-                   started=started, target=target, error=str(exc))
+            status, error = metrics.STATUS_ERROR, str(exc)
             response = _error(413, "payload_too_large", str(exc),
                               detail={"size": exc.size, "max_inline_bytes": exc.max_bytes,
                                       "presign_endpoint":
                                           f"/v1/objects/{exc.key}/presign"})
         except (VectorStoreError, validation.ValidationFailure,
                 ObjectStoreError, ValueError) as exc:
-            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_ERROR,
-                   started=started, target=target, error=str(exc))
+            status, error = metrics.STATUS_ERROR, str(exc)
             response = _error(422, "invalid_request", str(exc))
         except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_CRASH,
-                   started=started, target=target, error=f"{type(exc).__name__}: {exc}")
+            status, error = metrics.STATUS_CRASH, f"{type(exc).__name__}: {exc}"
             response = _error(502, "upstream_error", f"{type(exc).__name__}: {exc}")
-        else:
-            _audit(ctx, request, server=server, tool=tool, status=metrics.STATUS_OK,
-                   started=started, target=target)
+        # Audited once, after the response exists: the error branches used to
+        # log before building one, so `bytes_out` could never be known.
+        _audit(ctx, request, server=server, tool=tool, status=status,
+               started=started, target=target, error=error, response=response)
         response.headers["x-request-id"] = request.headers.get("x-request-id", "")
         return response
 
@@ -438,6 +486,7 @@ def routes(settings: Settings | None = None) -> list[Route]:
 
         async def put_object(request, c, caller) -> Response:
             key = validation.object_key(request.path_params["key"])
+            _reject_bucket_shaped_key(key, request.method)
             body: ObjectPutRequest = await _body(request, ObjectPutRequest)
             import base64
             import binascii
@@ -452,6 +501,7 @@ def routes(settings: Settings | None = None) -> list[Route]:
 
         async def get_object(request, c, caller) -> Response:
             key = validation.object_key(request.path_params["key"])
+            _reject_bucket_shaped_key(key, request.method)
             bucket = request.query_params.get("bucket") or None
             payload = c.objects.get_object(key, bucket=bucket,
                                            max_bytes=c.settings.max_inline_object_bytes)
@@ -459,18 +509,21 @@ def routes(settings: Settings | None = None) -> list[Route]:
 
         async def stat_object(request, c, caller) -> Response:
             key = validation.object_key(request.path_params["key"])
+            _reject_bucket_shaped_key(key, request.method)
             bucket = request.query_params.get("bucket") or None
             payload = c.objects.stat_object(key, bucket=bucket)
             return _json(object_contracts.ObjectStat.model_validate(payload))
 
         async def delete_object(request, c, caller) -> Response:
             key = validation.object_key(request.path_params["key"])
+            _reject_bucket_shaped_key(key, request.method)
             bucket = request.query_params.get("bucket") or None
             payload = c.objects.remove_object(key, bucket=bucket)
             return _json(object_contracts.RemoveResult.model_validate(payload))
 
         async def presign(request, c, caller) -> Response:
             key = validation.object_key(request.path_params["key"])
+            _reject_bucket_shaped_key(key, request.method)
             body = PresignRequest() if not await _has_body(request) else \
                 await _body(request, PresignRequest)
             ttl = None
@@ -483,9 +536,23 @@ def routes(settings: Settings | None = None) -> list[Route]:
         async def ensure_bucket(request, c, caller) -> Response:
             body = BucketCreate() if not await _has_body(request) else \
                 await _body(request, BucketCreate)
-            _store, created = c.objects.ensure_bucket(bucket=body.bucket)
+            # The query parameter used to be ignored in silence, so
+            # `POST /v1/objects/buckets?bucket=foo` answered for the *default*
+            # bucket and the caller believed it had created `foo`. Every other
+            # object route reads `bucket` from the query string, so accepting it
+            # here is the consistent fix — but a query/body disagreement is a
+            # caller bug worth naming rather than resolving arbitrarily.
+            query_bucket = request.query_params.get("bucket") or None
+            if query_bucket and body.bucket and query_bucket != body.bucket:
+                raise RestError(
+                    422, "invalid_request",
+                    f"bucket mismatch: query says {query_bucket!r}, "
+                    f"body says {body.bucket!r}",
+                    detail={"query": query_bucket, "body": body.bucket})
+            name = body.bucket or query_bucket
+            _store, created = c.objects.ensure_bucket(bucket=name)
             return _json(object_contracts.BucketResult.model_validate(
-                {"bucket": body.bucket or c.settings.minio_bucket, "created": created}))
+                {"bucket": name or c.settings.minio_bucket, "created": created}))
 
         async def remove_prefix(request, c, caller) -> Response:
             prefix = validation.object_prefix(request.query_params.get("prefix", ""))
