@@ -485,3 +485,115 @@ def test_an_unset_quota_reads_back_the_defaults_as_not_explicit(access_app) -> N
 
     assert body["max_calls"] == 200
     assert body["explicit"] is False
+
+
+# ------------------------------------------------------- OAuth consent identity
+def _oauth_provider(tmp_path, *, with_user: bool = True):
+    from rag_store.gateway.access import AccessStore
+    from rag_store.gateway.oauth_provider import SimpleOAuthProvider
+    from rag_store.gateway.store import OAuthStore
+
+    access = AccessStore(tmp_path / "access.sqlite3")
+    if with_user:
+        access.put_user("alice", role="member", password="alice-pw")
+        access.put_user("boss", role="admin", password="boss-pw")
+    return SimpleOAuthProvider(
+        OAuthStore(tmp_path / "oauth.sqlite3"), admin_password="s3cret",
+        access_ttl=3600, refresh_ttl=3600, access_store=access), access
+
+
+def test_consent_authenticates_a_real_user_and_carries_its_subject(tmp_path) -> None:
+    """The token's subject was hard-coded to "operator", so every caller was
+    the same principal and the role model could never apply over OAuth."""
+    provider, access = _oauth_provider(tmp_path)
+    request_id = _make_pending(provider)
+
+    from urllib.parse import parse_qs, urlparse
+
+    redirect = provider.approve(request_id, "alice-pw", "alice")
+    code = parse_qs(urlparse(redirect).query)["code"][0]
+
+    # `peek_code` rather than `take_code`: the exchange consumes it later.
+    assert provider.store.peek_code(code).subject == "alice"
+
+
+def test_an_admin_approval_carries_the_admin_subject(tmp_path) -> None:
+    """The subject is what `_role_of` resolves, so an admin token must say so."""
+    provider, access = _oauth_provider(tmp_path)
+    request_id = _make_pending(provider)
+
+    from urllib.parse import parse_qs, urlparse
+
+    redirect = provider.approve(request_id, "boss-pw", "boss")
+    code = parse_qs(urlparse(redirect).query)["code"][0]
+
+    assert provider.store.peek_code(code).subject == "boss"
+    assert access.get_user("boss").role == "admin"
+
+
+def test_a_wrong_password_does_not_consume_the_pending_request(tmp_path) -> None:
+    """The consent page re-renders on failure, so the request must survive."""
+    provider, access = _oauth_provider(tmp_path)
+    request_id = _make_pending(provider)
+
+    import pytest as _pytest
+
+    with _pytest.raises(PermissionError):
+        provider.approve(request_id, "wrong", "alice")
+
+    assert provider.pending(request_id) is not None
+
+
+def test_an_unknown_user_and_a_bad_password_are_indistinguishable(tmp_path) -> None:
+    """Otherwise the consent page becomes a username enumeration oracle."""
+    provider, access = _oauth_provider(tmp_path)
+    first = _make_pending(provider, client_id="c1")
+    second = _make_pending(provider, client_id="c2")
+
+    import pytest as _pytest
+
+    with _pytest.raises(PermissionError) as unknown:
+        provider.approve(first, "whatever", "ghost")
+    with _pytest.raises(PermissionError) as wrong:
+        provider.approve(second, "whatever", "alice")
+
+    assert str(unknown.value) == str(wrong.value)
+
+
+def test_the_admin_password_still_works_before_any_user_exists(tmp_path) -> None:
+    """Bootstrap: the first token cannot require a token to create its user."""
+    provider, access = _oauth_provider(tmp_path, with_user=False)
+    request_id = _make_pending(provider)
+
+    from urllib.parse import parse_qs, urlparse
+
+    redirect = provider.approve(request_id, "s3cret", "")
+
+    assert "code=" in redirect
+
+
+def test_a_disabled_user_cannot_approve(tmp_path) -> None:
+    provider, access = _oauth_provider(tmp_path)
+    access.put_user("alice", role="member", password="alice-pw", enabled=False)
+    request_id = _make_pending(provider)
+
+    import pytest as _pytest
+
+    with _pytest.raises(PermissionError):
+        provider.approve(request_id, "alice-pw", "alice")
+
+
+def _make_pending(provider, *, client_id: str = "c1") -> str:
+    """Put one authorization request into the pending store, as `/authorize` would."""
+    from mcp.shared.auth import OAuthClientInformationFull
+
+    client = OAuthClientInformationFull(
+        client_id=client_id, client_secret="s",
+        redirect_uris=["http://localhost/cb"], client_name="probe")
+    provider.store.put_client(client)
+    request_id = "req-" + client_id
+    provider.store.put_pending(request_id, client_id, {
+        "scopes": ["rag:read"], "code_challenge": "abc",
+        "redirect_uri": "http://localhost/cb", "state": "xyz",
+        "redirect_uri_provided_explicitly": True, "resource": None})
+    return request_id

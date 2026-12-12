@@ -109,7 +109,7 @@ TUI 是客户端，**不读网关的 `.env`**。读取顺序：
 | `dev` | 从 `RAG_STORE_TUI_TOKEN` 或登录屏取 token，`GET /v1/health` 校验 |
 | `oauth` | **只支持粘贴已有 access token**，见 §11 开放问题 1 |
 
-OAuth 模式现状（实测）：`client_registration_options.enabled=False`，且没有任何命令能写 `oauth_clients` 表，**拿不到 client_id**，授权码流程发不起来。TUI 不做浏览器跳转——打断交互，且回调地址需预注册。token 过期时提示用户刷新后重新粘贴。
+OAuth 模式现状：同意页已认证用户账号（见 `docs/API.md`「OAuth 模式下的身份」），但动态注册仍关闭，TUI 仍粘贴 token——它是操作员工具，不是浏览器客户端。TUI 不做浏览器跳转——打断交互，且回调地址需预注册。token 过期时提示用户刷新后重新粘贴。
 
 ### 5.3 启动自检（顺序很重要）
 
@@ -355,7 +355,7 @@ Textual 是异步的，但 HTTP 可能很慢（Milvus 冷启动可达数十秒�
 
 | # | 问题 | 建议 |
 | --- | --- | --- |
-| 1 | OAuth 模式下怎么登录？当前无 client 预置工具，动态注册关闭 | 第一版只支持粘贴 token；`seed-client` 作为独立后续项 |
+| 1 | ~~OAuth 模式下怎么登录？~~ | 已解决：同意页认证用户账号，token 带真实 `subject`；TUI 仍粘贴 token，因为它是操作员工具 |
 | 2 | 审计页选 A 还是 B？ | B（新增 `/v1/audit`），见 §8 |
 | 3 | TUI 要不要进容器？ | 不进。如需要，做单独镜像 tag |
 | 4 | 要不要向量搜索？ | 第一版不做，只做 `chunks_list` |

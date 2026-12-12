@@ -28,7 +28,8 @@ dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
 code { background: color-mix(in srgb, var(--fg) 8%, transparent); padding: .1rem .4rem;
        border-radius: 4px; font-size: .9em; }
-input[type=password] { width: 100%; padding: .55rem .7rem; border: 1px solid var(--line);
+label { display: block; font-size: .85rem; color: var(--muted); margin: .75rem 0 .3rem; }
+input[type=text], input[type=password] { width: 100%; padding: .55rem .7rem; border: 1px solid var(--line);
        border-radius: 6px; font: inherit; background: transparent; color: inherit; }
 .actions { display: flex; gap: .75rem; margin-top: 1.5rem; }
 button { font: inherit; padding: .55rem 1.1rem; border-radius: 6px; border: 1px solid var(--line);
@@ -58,6 +59,25 @@ def _error_page(message: str, status: int = 400) -> HTMLResponse:
 
 def _render_consent(provider: SimpleOAuthProvider, request_id: str,
                     pending) -> HTMLResponse:
+    # With an access store the operator signs in as a *user*, so the token's
+    # identity is that account; without one the admin password is the identity.
+    access_store = getattr(provider, "_access_store", None)
+    # Bootstrap mirrors the provider: before the first account exists there is
+    # no username to ask for, so the page must offer the admin password.
+    has_users = bool(access_store.list_users()) if access_store is not None else False
+    if has_users:
+        identity_fields = (
+            '<label for="username">Username</label>\n'
+            '  <input id="username" type="text" name="username" '
+            'autocomplete="username" required autofocus>\n'
+            '  <label for="password">Password</label>\n'
+            '  <input id="password" type="password" name="password" '
+            'autocomplete="current-password" required>')
+    else:
+        identity_fields = (
+            '<label for="password">Administrator password</label>\n'
+            '  <input id="password" type="password" name="password" '
+            'autocomplete="current-password" required autofocus>')
     scopes = ", ".join(escape(scope) for scope in pending.scopes) or "—"
     resource = escape(pending.resource) if pending.resource else "any resource"
     body = f"""
@@ -69,8 +89,7 @@ def _render_consent(provider: SimpleOAuthProvider, request_id: str,
 </dl>
 <form method="post" action="{escape(provider.consent_path)}">
   <input type="hidden" name="request_id" value="{escape(request_id)}">
-  <label for="password">Administrator password</label>
-  <input id="password" type="password" name="password" autocomplete="current-password" required autofocus>
+  {identity_fields}
   <div class="actions">
     <button type="submit" name="decision" value="approve" class="primary">Approve</button>
     <button type="submit" name="decision" value="deny">Deny</button>
@@ -110,7 +129,8 @@ async def consent_endpoint(provider: SimpleOAuthProvider, request: Request):
     if decision != "approve":
         return _error_page("unknown decision")
     try:
-        redirect = provider.approve(request_id, str(form.get("password", "")))
+        redirect = provider.approve(request_id, str(form.get("password", "")),
+                                    str(form.get("username", "")))
     except PermissionError as exc:
         # Re-render rather than redirect: the request is still pending.
         pending = provider.pending(request_id)

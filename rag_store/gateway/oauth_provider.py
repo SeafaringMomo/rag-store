@@ -50,9 +50,14 @@ class SimpleOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
     """Local single-operator authorization server backed by SQLite."""
 
     def __init__(self, store: OAuthStore, *, admin_password: str, access_ttl: int,
-                 refresh_ttl: int, consent_path: str = "/authorize/consent"):
+                 refresh_ttl: int, consent_path: str = "/authorize/consent",
+                 access_store=None):
         self.store = store
         self._admin_password = admin_password
+        # When an access store is configured, the consent page authenticates a
+        # *user* and the token carries that subject. Without one, the gateway is
+        # a single-operator deployment and the admin password is the identity.
+        self._access_store = access_store
         self.access_ttl = access_ttl
         self.refresh_ttl = refresh_ttl
         self.consent_path = consent_path
@@ -101,17 +106,21 @@ class SimpleOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
             scopes=record["params"].get("scopes") or [],
             resource=record["params"].get("resource"))
 
-    def approve(self, request_id: str, password: str) -> str:
+    def approve(self, request_id: str, password: str,
+                subject: str = "") -> str:
         """Consume a pending request and mint an authorization code.
 
-        Returns the URL to redirect the client to. Raises `PermissionError` when
-        the local password is wrong and `KeyError` when the request is unknown or
-        expired.
+        With an access store configured, `subject` names the user being
+        authenticated and `password` is theirs; the token's identity — and so
+        the role `_role_of` resolves — comes from that account. Without one,
+        the admin password is the identity and the subject stays `operator`.
+
+        The identity is resolved *before* the pending request is consumed: a
+        bad password raises while the request is still pending, so the consent
+        page can re-render the same form instead of making the user restart the
+        client flow. `take_pending` is the only consuming call.
         """
-        if not self._admin_password:
-            raise PermissionError("RAG_STORE_ADMIN_PASSWORD is not configured; token issuance is disabled")
-        if not hmac.compare_digest(password or "", self._admin_password):
-            raise PermissionError("incorrect administrator password")
+        identity = self._authenticate(password, subject)
         record = self.store.take_pending(request_id)
         if not record:
             raise KeyError(request_id)
@@ -125,7 +134,7 @@ class SimpleOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
             redirect_uri=params["redirect_uri"],
             redirect_uri_provided_explicitly=params.get("redirect_uri_provided_explicitly", True),
             resource=params.get("resource"),
-            subject="operator",
+            subject=identity,
         )
         self.store.put_code(code)
         query: dict[str, Any] = {"code": code.code}
@@ -198,6 +207,36 @@ class SimpleOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
         self.store.revoke(token.token)
 
     # ------------------------------------------------------------ helpers
+    def _authenticate(self, password: str, subject: str) -> str:
+        """Who this approval is for. Raises `PermissionError` on a bad login."""
+        if self._access_store is not None:
+            # Bootstrap: with no accounts yet, the admin password still works.
+            # Otherwise the very first token could never be issued, because
+            # creating a user requires a token.
+            if not self._access_store.list_users():
+                if not self._admin_password:
+                    raise PermissionError(
+                        "no users exist and RAG_STORE_ADMIN_PASSWORD is empty; "
+                        "create an admin first (POST /v1/users with the dev token)")
+                if not hmac.compare_digest(password or "", self._admin_password):
+                    raise PermissionError("incorrect administrator password")
+                return "operator"
+            if not subject:
+                raise PermissionError("username is required")
+            user = self._access_store.authenticate(subject, password or "")
+            if user is None:
+                # One message for "no such user" and "wrong password": naming
+                # which it was turns the consent page into a user enumeration
+                # oracle.
+                raise PermissionError("incorrect username or password")
+            return user.subject
+        if not self._admin_password:
+            raise PermissionError(
+                "RAG_STORE_ADMIN_PASSWORD is not configured; token issuance is disabled")
+        if not hmac.compare_digest(password or "", self._admin_password):
+            raise PermissionError("incorrect administrator password")
+        return "operator"
+
     def _issue(self, client_id: str, scopes: list[str], *, resource: str | None,
                subject: str) -> OAuthToken:
         valid = [scope for scope in scopes if scope in ALL_SCOPES]

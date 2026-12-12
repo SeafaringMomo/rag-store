@@ -947,3 +947,21 @@ test_api_document_lists_every_route` 保证新增路由必须同步写进本文�
 - **展示层不是访问控制**：字段隐藏与脱敏只作用于经由网关的响应；能直连 MinIO/Milvus 的应用不受约束。
 - **`presign.url` 对普通用户隐藏**，因此普通用户无法直连大文件，只能读内联（受 `MAX_INLINE_KB` 限制）。
 - **无资源级审计细分**：审计记录 `tool` 与 `target`，不记录被访问的 database —— 加 `database` 列需要迁移。
+
+### OAuth 模式下的身份
+
+`auth_mode=oauth` 时，同意页（`/authorize/consent`）认证的是**用户账号**，不是管理员密码：
+
+- 有用户时：页面问用户名 + 密码，token 的 `subject` 就是该账号，`role` 由 `users` 表决定。
+- 无用户时：回退到管理员密码，`subject` 为 `operator`。这是自举路径——第一个 token 不可能要求先有 token 才能创建用户。
+
+登录失败时页面**重新渲染**而不是重定向：待处理的授权请求仍然有效，不用从头再来。
+
+"用户不存在"与"密码错误"返回**同一条消息**，否则同意页会变成用户名枚举工具。
+
+**自举顺序**：
+
+1. 以 dev token（带 `rag:admin`）调 `POST /v1/users` 创建第一个管理员
+2. 之后 OAuth 同意页用该账号登录，token 带上正确的 `subject` 与角色
+3. 管理员在 TUI 用户页管理其余账号
+
