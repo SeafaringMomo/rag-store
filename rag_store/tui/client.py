@@ -401,6 +401,20 @@ class StoreClient:
             "DELETE", f"/users/{quote(subject, safe='')}/grants/{resource}",
             timeout=TIMEOUT_WRITE, params={"name": name}) or {}
 
+    # ----------------------------------------------------- oauth clients
+    async def clients(self) -> dict[str, Any]:
+        return await self._request("GET", "/oauth/clients",
+                                   timeout=TIMEOUT_READ) or {}
+
+    async def put_client(self, body: dict[str, Any]) -> dict[str, Any]:
+        return await self._request("PUT", "/oauth/clients",
+                                   timeout=TIMEOUT_WRITE, json=body) or {}
+
+    async def delete_client(self, client_id: str) -> dict[str, Any]:
+        return await self._request(
+            "DELETE", f"/oauth/clients/{quote(client_id, safe='')}",
+            timeout=TIMEOUT_WRITE) or {}
+
     async def quota(self, subject: str) -> dict[str, Any]:
         return await self._request(
             "GET", f"/users/{quote(subject, safe='')}/quota",

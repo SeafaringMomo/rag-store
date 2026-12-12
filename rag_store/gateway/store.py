@@ -105,6 +105,19 @@ class OAuthStore:
                 "ON CONFLICT(client_id) DO UPDATE SET payload=excluded.payload",
                 (client.client_id, client.model_dump_json(), _now_iso()))
 
+    def list_clients(self) -> list[OAuthClientInformationFull]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM oauth_clients ORDER BY client_id").fetchall()
+        return [OAuthClientInformationFull.model_validate_json(r["payload"])
+                for r in rows]
+
+    def delete_client(self, client_id: str) -> bool:
+        with self.connection() as conn:
+            cursor = conn.execute("DELETE FROM oauth_clients WHERE client_id=?",
+                                  (client_id,))
+        return cursor.rowcount > 0
+
     def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         with self.connection() as conn:
             row = conn.execute("SELECT payload FROM oauth_clients WHERE client_id=?",

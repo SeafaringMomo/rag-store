@@ -597,3 +597,89 @@ def _make_pending(provider, *, client_id: str = "c1") -> str:
         "redirect_uri": "http://localhost/cb", "state": "xyz",
         "redirect_uri_provided_explicitly": True, "resource": None})
     return request_id
+
+
+# --------------------------------------------------- OAuth client seeding
+def _client_app(monkeypatch, tmp_path, *, auth_mode: str = "oauth", scopes=None):
+    """The `/v1` routes with a chosen auth mode and a real OAuth store."""
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+    from starlette.testclient import TestClient
+
+    import rag_store.rest as rest
+    import rag_store.sdk.auth as auth
+    from rag_store.gateway.access import AccessStore
+    from rag_store.gateway.presentation import PolicyStore
+    from tests.test_mcp_rest import settings_for
+
+    settings = settings_for(tmp_path, auth_mode=auth_mode)
+    store = AccessStore(tmp_path / "access.sqlite3")
+    store.put_user("admin", role="admin")
+    ctx = rest.RestContext(
+        settings=settings, audit=rest.AuditLog(tmp_path / "audit.sqlite3"),
+        vector=FakeVectorStore(), objects=FakeObjectStore(), graph=FakeGraphStore(),
+        access=store, policies=PolicyStore(store))
+
+    granted = scopes or {"rag:read", "rag:write", "rag:admin"}
+    monkeypatch.setattr(rest, "rest_context", lambda s=None: ctx)
+    monkeypatch.setattr(rest, "_caller", lambda request: auth.Caller(
+        client_id="admin", subject="admin", scopes=frozenset(granted)))
+
+    app = Starlette(routes=[Mount("/v1", routes=rest.routes())])
+    app.state.rest = ctx
+    return TestClient(app)
+
+
+def test_seeding_a_client_pins_its_scopes_and_redirects(monkeypatch, tmp_path) -> None:
+    client = _client_app(monkeypatch, tmp_path)
+
+    response = client.put("/v1/oauth/clients", json={
+        "client_id": "workbench", "client_name": "RAG 工作台",
+        "redirect_uris": ["http://127.0.0.1:8765/callback"],
+        "scopes": ["rag:read", "rag:write"]})
+    listed = client.get("/v1/oauth/clients").json()
+
+    assert response.status_code == 201
+    assert listed["count"] == 1
+    assert listed["clients"][0]["client_id"] == "workbench"
+    assert listed["clients"][0]["scopes"] == ["rag:read", "rag:write"]
+
+
+def test_a_client_scope_outside_the_allowed_set_is_rejected(monkeypatch, tmp_path) -> None:
+    """A seeded client's scope is its ceiling; a typo must not become a grant."""
+    client = _client_app(monkeypatch, tmp_path)
+
+    response = client.put("/v1/oauth/clients", json={
+        "client_id": "bad", "redirect_uris": ["http://localhost/cb"],
+        "scopes": ["rag:read", "rag:everything"]})
+
+    assert response.status_code == 422
+    assert client.get("/v1/oauth/clients").json()["count"] == 0
+
+
+def test_client_routes_are_admin_only(monkeypatch, tmp_path) -> None:
+    client = _client_app(monkeypatch, tmp_path, scopes={"rag:read"})
+    assert client.get("/v1/oauth/clients").status_code == 403
+
+
+def test_client_routes_refuse_in_dev_mode(monkeypatch, tmp_path) -> None:
+    """Clients are an OAuth concept; in dev mode there is nobody to register."""
+    client = _client_app(monkeypatch, tmp_path, auth_mode="dev")
+
+    response = client.put("/v1/oauth/clients", json={
+        "client_id": "x", "redirect_uris": ["http://localhost/cb"],
+        "scopes": ["rag:read"]})
+
+    assert response.status_code == 409
+
+
+def test_deleting_a_client_removes_it_and_a_missing_one_is_404(monkeypatch,
+                                                              tmp_path) -> None:
+    client = _client_app(monkeypatch, tmp_path)
+    client.put("/v1/oauth/clients", json={
+        "client_id": "gone", "redirect_uris": ["http://localhost/cb"],
+        "scopes": ["rag:read"]})
+
+    assert client.delete("/v1/oauth/clients/gone").status_code == 200
+    assert client.get("/v1/oauth/clients").json()["count"] == 0
+    assert client.delete("/v1/oauth/clients/gone").status_code == 404

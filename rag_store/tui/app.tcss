@@ -142,16 +142,17 @@ BackendCard.card-bad {
     min-width: 28;
 }
 
-#users-left DataTable, #grants, #grants-body {
+#users-left DataTable, #grants, #grants-body, #clients, #clients-body {
     height: 1fr;
 }
 
-#users-toolbar, #user-form, #user-actions, #grant-form, #quota-form {
+#users-toolbar, #user-form, #user-actions, #grant-form, #quota-form,
+#client-form {
     height: auto;
     padding: 0 1;
 }
 
-#user-form Input, #grant-form Input, #quota-form Input {
+#user-form Input, #grant-form Input, #quota-form Input, #client-form Input {
     width: 1fr;
 }
 

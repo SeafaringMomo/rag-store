@@ -464,3 +464,76 @@ async def test_adding_a_grant_sends_the_resource_kind_and_write_flag() -> None:
     import json as _json
     sent = _json.loads(body)
     assert sent == {"resource": "bucket", "name": "documents", "write": True}
+
+
+async def test_oauth_clients_are_listed_and_registered() -> None:
+    fake = FakeGateway()
+    fake.route("GET /users", 200, {"count": 0, "users": []})
+    fake.route("GET /oauth/clients", 200, {"count": 1, "clients": [
+        {"client_id": "workbench", "client_name": "工作台",
+         "redirect_uris": ["http://127.0.0.1:8765/cb"],
+         "scopes": ["rag:read", "rag:write"]}]})
+    fake.route("PUT /oauth/clients", 201,
+               {"client_id": "probe", "redirect_uris": ["http://localhost/cb"],
+                "scopes": ["rag:read"]})
+
+    app = app_for(fake)
+    async with app.run_test() as pilot:
+        await connect(pilot)
+        page = await open_tab(pilot, "tab-users")
+        table = page.query_one("#clients")
+        assert await wait_for(pilot, lambda: table.row_count == 1)
+
+        page.query_one("#client-id").value = "probe"
+        page.query_one("#client-redirect").value = "http://localhost/cb"
+        page.add_client()
+        assert await wait_for(
+            pilot, lambda: any(c[0] == "PUT" and "oauth/clients" in c[1]
+                               for c in fake.calls))
+        body = [c for c in fake.calls
+                if c[0] == "PUT" and "oauth/clients" in c[1]][0][2]
+
+    import json as _json
+    assert _json.loads(body) == {"client_id": "probe",
+                                 "redirect_uris": ["http://localhost/cb"],
+                                 "scopes": ["rag:read"]}
+
+
+async def test_dev_mode_explains_why_there_are_no_clients() -> None:
+    """409 in dev mode is expected, not a failure to report as an error."""
+    fake = FakeGateway()
+    fake.route("GET /users", 200, {"count": 0, "users": []})
+    fake.route("GET /oauth/clients", 409,
+               error_body("not_oauth", "clients exist only in auth_mode=oauth"))
+
+    app = app_for(fake)
+    async with app.run_test() as pilot:
+        await connect(pilot)
+        page = await open_tab(pilot, "tab-users")
+        table = page.query_one("#clients")
+        assert await wait_for(
+            pilot, lambda: table.row_count == 1
+            and "dev" in str(table.get_row_at(0)[1]))
+
+
+async def test_deleting_the_selected_client_sends_its_id() -> None:
+    """The button was wired to a handler nothing called; this pins the wiring."""
+    fake = FakeGateway()
+    fake.route("GET /users", 200, {"count": 0, "users": []})
+    fake.route("GET /oauth/clients", 200, {"count": 1, "clients": [
+        {"client_id": "obsolete", "redirect_uris": ["http://localhost/cb"],
+         "scopes": ["rag:read"]}]})
+    fake.route("DELETE /oauth/clients/obsolete", 200,
+               {"client_id": "obsolete", "deleted": True})
+
+    app = app_for(fake)
+    async with app.run_test() as pilot:
+        await connect(pilot)
+        page = await open_tab(pilot, "tab-users")
+        table = page.query_one("#clients")
+        assert await wait_for(pilot, lambda: table.row_count == 1)
+
+        page.query_one("#client-delete").press()
+        assert await wait_for(
+            pilot, lambda: any(c[0] == "DELETE" and "obsolete" in c[1]
+                               for c in fake.calls))

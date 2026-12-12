@@ -40,7 +40,7 @@ from rag_store.sdk.audit import AuditLog
 from rag_store.gateway.access import (RESOURCE_BUCKET, RESOURCE_MILVUS_DB,
                                      RESOURCE_NEO4J_DB, ROLE_ADMIN,
                                      ROLE_MEMBER)
-from rag_store.sdk.auth import (SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, Caller,
+from rag_store.sdk.auth import (ALL_SCOPES, SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, Caller,
                                  ERROR_UNAUTHORIZED, caller_from_token)
 from rag_store.sdk.settings import Settings, load_settings
 from rag_store.vector import contracts as vector_contracts
@@ -180,6 +180,32 @@ class QuotaOut(BaseModel):
     max_calls: int = 200
     explicit: bool = False
     used: int = 0
+
+
+class ClientCreate(BaseModel):
+    """An OAuth client an administrator seeds. Dynamic registration stays off."""
+
+    client_id: str = Field(min_length=1, max_length=128)
+    client_name: str = ""
+    redirect_uris: list[str] = Field(min_length=1)
+    scopes: list[str] = Field(default_factory=list)
+
+
+class ClientOut(BaseModel):
+    client_id: str
+    client_name: str = ""
+    redirect_uris: list[str] = Field(default_factory=list)
+    scopes: list[str] = Field(default_factory=list)
+
+
+class ClientPage(BaseModel):
+    count: int
+    clients: list[ClientOut]
+
+
+class ClientDeleted(BaseModel):
+    client_id: str
+    deleted: bool = True
 
 
 class DeletedOut(BaseModel):
@@ -1041,8 +1067,59 @@ def routes(settings: Settings | None = None) -> list[Route]:
             c.access.delete_quota(subject)
             return _json(QuotaRemoved(subject=subject))
 
+        def _oauth_store(c):
+            if c.settings.auth_mode.lower() != "oauth":
+                raise RestError(409, "not_oauth",
+                                "clients exist only in auth_mode=oauth")
+            from rag_store.gateway.store import OAuthStore
+
+            from rag_store.gateway.main import oauth_database
+            return OAuthStore(oauth_database(c.settings))
+
+        def _client_out(client) -> ClientOut:
+            return ClientOut(client_id=client.client_id,
+                             client_name=client.client_name or "",
+                             redirect_uris=[str(u) for u in client.redirect_uris],
+                             scopes=list(client.scope.split()) if client.scope else [])
+
+        async def list_clients(request, c, caller) -> Response:
+            clients = _oauth_store(c).list_clients()
+            return _json(ClientPage(count=len(clients),
+                                    clients=[_client_out(x) for x in clients]))
+
+        async def put_client(request, c, caller) -> Response:
+            from mcp.shared.auth import OAuthClientInformationFull
+            from pydantic import AnyUrl
+
+            body: ClientCreate = await _body(request, ClientCreate)
+            unknown = [x for x in body.scopes if x not in ALL_SCOPES]
+            if unknown:
+                raise RestError(422, "invalid_scope",
+                                f"unknown scopes: {', '.join(unknown)}",
+                                detail={"allowed": list(ALL_SCOPES)})
+            # The empty scope string means "whatever is asked for", which is the
+            # opposite of what seeding a client is for: pin the ceiling here.
+            client = OAuthClientInformationFull(
+                client_id=body.client_id, client_name=body.client_name or None,
+                redirect_uris=[AnyUrl(u) for u in body.redirect_uris],
+                scope=" ".join(body.scopes))
+            _oauth_store(c).put_client(client)
+            return _json(_client_out(client), status=201)
+
+        async def delete_client(request, c, caller) -> Response:
+            client_id = request.path_params["client_id"]
+            if not _oauth_store(c).delete_client(client_id):
+                raise RestError(404, "not_found", f"no such client: {client_id}")
+            return _json(ClientDeleted(client_id=client_id))
+
         admin = SCOPE_ADMIN
         return [
+            _route("/oauth/clients", ["GET"], admin, "gateway",
+                   "oauth_clients_list", list_clients),
+            _route("/oauth/clients", ["PUT"], admin, "gateway",
+                   "oauth_clients_put", put_client),
+            _route("/oauth/clients/{client_id}", ["DELETE"], admin, "gateway",
+                   "oauth_clients_delete", delete_client),
             _route("/users", ["GET"], admin, "gateway", "users_list", list_users),
             _route("/users", ["POST"], admin, "gateway", "users_put", put_user),
             _route("/users/{subject}", ["DELETE"], admin, "gateway",

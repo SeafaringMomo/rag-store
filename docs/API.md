@@ -899,6 +899,29 @@ test_api_document_lists_every_route` 保证新增路由必须同步写进本文�
 
 旧名 `MCP_*` 已不再读取；仍在使用它的部署会拿到上述默认值。
 
+### OAuth 客户端预置
+
+动态注册保持关闭（开放注册等于让任何进程都能申请凭据）。管理员显式登记客户端：
+
+```bash
+# 登记：redirect_uris 必须预注册，scopes 即该客户端的权限上限
+curl -X PUT $BASE/v1/oauth/clients -H "Authorization: Bearer $ADMIN" \
+  -d '{"client_id":"workbench","client_name":"RAG 工作台",
+       "redirect_uris":["http://127.0.0.1:8765/callback"],
+       "scopes":["rag:read","rag:write"]}'
+
+curl $BASE/v1/oauth/clients -H "Authorization: Bearer $ADMIN"
+curl -X DELETE $BASE/v1/oauth/clients/workbench -H "Authorization: Bearer $ADMIN"
+```
+
+路由：`GET /v1/oauth/clients`、`PUT /v1/oauth/clients`、`DELETE /v1/oauth/clients/{client_id}`。
+
+不在 `rag:read`/`rag:write`/`rag:admin` 内的 scope 返回 422。
+
+`auth_mode=dev` 时这些路由返回 **409**：客户端只对 OAuth 模式有意义。
+
+**scope 是上限，不是授予**。客户端拿到 `rag:write` 只意味着它*可以请求*写权限；用户仍须在同意页登录，且其角色与资源授权另行检查。
+
 ## 8. 权限模型的实现说明
 
 ### 数据在哪

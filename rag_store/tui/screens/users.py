@@ -66,12 +66,24 @@ class UsersPage(Vertical):
                     yield Input(placeholder="次数上限，0=不限", id="quota-max",
                                 value="200", type="integer")
                     yield Button("保存配额", id="quota-save")
+                yield Static("OAuth 客户端（仅 oauth 模式）", classes="panel-title")
+                with Horizontal(id="client-form"):
+                    yield Input(placeholder="client_id", id="client-id")
+                    yield Input(placeholder="redirect_uri", id="client-redirect")
+                    yield Input(placeholder="scopes，逗号分隔", id="client-scopes",
+                                value="rag:read")
+                    yield Button("登记客户端", id="client-add")
+                    yield Button("删除选中", id="client-delete", variant="error")
+                with VerticalScroll(id="clients-body"):
+                    yield DataTable(id="clients", cursor_type="row")
 
     def on_mount(self) -> None:
         users = self.query_one("#users", DataTable)
         users.add_columns("subject", "显示名", "角色", "状态")
         grants = self.query_one("#grants", DataTable)
         grants.add_columns("资源", "名称", "权限")
+        clients = self.query_one("#clients", DataTable)
+        clients.add_columns("client_id", "redirect_uris", "scopes")
         self.query_one("#user-role", Select).value = "member"
         self.query_one("#grant-resource", Select).value = "bucket"
         self.query_one("#grant-write", Select).value = "0"
@@ -101,6 +113,7 @@ class UsersPage(Vertical):
                           user.get("role") or "",
                           "启用" if user.get("enabled", True) else "停用",
                           key=user.get("subject") or "")
+        self.load_clients()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.data_table.id != "users":
@@ -229,12 +242,71 @@ class UsersPage(Vertical):
         self.app.notify(f"已设置 {subject} 的配额")
         self.show_detail(subject)
 
+    # ----------------------------------------------------- oauth clients
+    @work(exclusive=True)
+    async def load_clients(self) -> None:
+        client = getattr(self.app, "client", None)
+        if client is None:
+            return
+        table = self.query_one("#clients", DataTable)
+        try:
+            payload = await client.clients()
+        except GatewayError as exc:
+            table.clear()
+            # dev mode answers 409, which is expected rather than an error.
+            if exc.status == 409:
+                table.add_row("—", "dev 模式无 OAuth 客户端", "")
+            return
+        table.clear()
+        for item in payload.get("clients") or []:
+            table.add_row(item.get("client_id") or "",
+                          ", ".join(item.get("redirect_uris") or []),
+                          " ".join(item.get("scopes") or []),
+                          key=item.get("client_id") or "")
+
+    @work(exclusive=True)
+    async def add_client(self) -> None:
+        client = self.app.client  # type: ignore[attr-defined]
+        client_id = self.query_one("#client-id", Input).value.strip()
+        redirect = self.query_one("#client-redirect", Input).value.strip()
+        raw_scopes = self.query_one("#client-scopes", Input).value
+        scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()]
+        if not client_id or not redirect:
+            self.app.notify("client_id 与 redirect_uri 必填", severity="warning")
+            return
+        try:
+            await client.put_client({"client_id": client_id,
+                                     "redirect_uris": [redirect],
+                                     "scopes": scopes})
+        except GatewayError as exc:
+            self.app.notify(exc.message, severity="error")
+            return
+        self.app.notify(f"已登记客户端 {client_id}")
+        self.load_clients()
+
+    @work(exclusive=True)
+    async def delete_selected_client(self) -> None:
+        table = self.query_one("#clients", DataTable)
+        if table.cursor_row < 0 or not table.row_count:
+            return
+        client_id = str(table.coordinate_to_cell_key(
+            table.cursor_coordinate).row_key.value)
+        try:
+            await self.app.client.delete_client(client_id)  # type: ignore[attr-defined]
+        except GatewayError as exc:
+            self.app.notify(exc.message, severity="error")
+            return
+        self.app.notify(f"已删除客户端 {client_id}")
+        self.load_clients()
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         handlers = {"users-refresh": self.action_refresh,
                     "user-save": self.save_user,
                     "user-delete": self.delete_user,
                     "grant-add": self.add_grant,
-                    "quota-save": self.save_quota}
+                    "quota-save": self.save_quota,
+                    "client-add": self.add_client,
+                    "client-delete": self.delete_selected_client}
         handler = handlers.get(event.button.id or "")
         if handler:
             handler()
