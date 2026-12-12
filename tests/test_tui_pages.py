@@ -370,3 +370,97 @@ async def test_refresh_key_hits_the_visible_page_the_not_the_dashboard() -> None
         after = len([c for c in fake.calls if c[1] == "/v1/graph/nodes"])
 
     assert after == before + 1
+
+
+# ------------------------------------------------------------------ users
+async def test_users_page_lists_users_and_their_grants() -> None:
+    fake = FakeGateway()
+    fake.route("GET /users", 200, {"count": 2, "users": [
+        {"subject": "admin", "display_name": "", "role": "admin", "enabled": True},
+        {"subject": "workbench", "display_name": "工作台", "role": "member",
+         "enabled": True}]})
+    fake.route("GET /users/workbench/grants", 200,
+               {"subject": "workbench", "count": 1, "grants": [
+                   {"resource": "milvus_database", "name": "db1", "write": False}]})
+    fake.route("GET /users/workbench/quota", 200,
+               {"subject": "workbench", "window_secs": 3600, "max_calls": 200,
+                "explicit": False})
+
+    app = app_for(fake)
+    async with app.run_test() as pilot:
+        await connect(pilot)
+        page = await open_tab(pilot, "tab-users")
+        table = page.query_one("#users")
+        assert await wait_for(pilot, lambda: table.row_count == 2)
+        # Selecting a row loads that user's grants and quota.
+        page.selected = "workbench"
+        page.load_grants("workbench")
+        grants = page.query_one("#grants")
+        assert await wait_for(pilot, lambda: grants.row_count == 1)
+        row = tuple(grants.get_row_at(0))
+
+    assert row[0] == "milvus_database" and row[1] == "db1" and row[2] == "只读"
+
+
+async def test_users_page_explains_a_403_rather_than_showing_an_empty_table() -> None:
+    fake = FakeGateway()
+    fake.route("GET /users", 403,
+               error_body("insufficient_scope", "requires rag:admin"))
+
+    app = app_for(fake)
+    async with app.run_test() as pilot:
+        await connect(pilot)
+        page = await open_tab(pilot, "tab-users")
+        detail = page.query_one("#user-detail")
+        assert await wait_for(pilot, lambda: "rag:admin" in str(detail.content))
+        assert page.query_one("#users").row_count == 0
+
+
+async def test_saving_a_user_sends_the_role_and_never_a_blank_password() -> None:
+    """A blank password field must mean "leave it alone", not "clear it"."""
+    fake = FakeGateway()
+    fake.route("GET /users", 200, {"count": 0, "users": []})
+    fake.route("POST /users", 201,
+               {"subject": "newbie", "display_name": "", "role": "member",
+                "enabled": True})
+
+    app = app_for(fake)
+    async with app.run_test() as pilot:
+        await connect(pilot)
+        page = await open_tab(pilot, "tab-users")
+        page.query_one("#user-subject").value = "newbie"
+        page.save_user()
+        assert await wait_for(
+            pilot, lambda: any(c[0] == "POST" and "users" in c[1] for c in fake.calls))
+        body = [c for c in fake.calls if c[0] == "POST" and "users" in c[1]][0][2]
+
+    import json as _json
+    sent = _json.loads(body)
+    assert sent["role"] == "member"
+    assert "password" not in sent
+
+
+async def test_adding_a_grant_sends_the_resource_kind_and_write_flag() -> None:
+    fake = FakeGateway()
+    fake.route("GET /users", 200, {"count": 1, "users": [
+        {"subject": "workbench", "role": "member", "enabled": True}]})
+    fake.route("GET /users/workbench/grants", 200,
+               {"subject": "workbench", "count": 0, "grants": []})
+    fake.route("PUT /users/workbench/grants", 201,
+               {"resource": "bucket", "name": "documents", "write": True})
+
+    app = app_for(fake)
+    async with app.run_test() as pilot:
+        await connect(pilot)
+        page = await open_tab(pilot, "tab-users")
+        page.query_one("#user-subject").value = "workbench"
+        page.query_one("#grant-name").value = "documents"
+        page.query_one("#grant-write").value = "1"
+        page.add_grant()
+        assert await wait_for(
+            pilot, lambda: any(c[0] == "PUT" and "grants" in c[1] for c in fake.calls))
+        body = [c for c in fake.calls if c[0] == "PUT" and "grants" in c[1]][0][2]
+
+    import json as _json
+    sent = _json.loads(body)
+    assert sent == {"resource": "bucket", "name": "documents", "write": True}

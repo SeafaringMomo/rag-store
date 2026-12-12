@@ -22,6 +22,7 @@ Design rules this module keeps:
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal
 
@@ -36,6 +37,9 @@ from rag_store.object.service import (BucketNotFound, ObjectNotFound, ObjectStor
                                       ObjectTooLarge)
 from rag_store.sdk import metrics, validation
 from rag_store.sdk.audit import AuditLog
+from rag_store.gateway.access import (RESOURCE_BUCKET, RESOURCE_MILVUS_DB,
+                                     RESOURCE_NEO4J_DB, ROLE_ADMIN,
+                                     ROLE_MEMBER)
 from rag_store.sdk.auth import (SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, Caller,
                                  ERROR_UNAUTHORIZED, caller_from_token)
 from rag_store.sdk.settings import Settings, load_settings
@@ -127,6 +131,74 @@ class AuditEntry(BaseModel):
     error: str = ""
 
 
+class UserCreate(BaseModel):
+    subject: str = Field(min_length=1, max_length=128)
+    role: Literal["admin", "member"] = "member"
+    display_name: str = ""
+    password: str | None = Field(default=None, max_length=256)
+    enabled: bool = True
+
+
+class UserOut(BaseModel):
+    subject: str
+    display_name: str = ""
+    role: str
+    enabled: bool = True
+
+
+class UserPage(BaseModel):
+    count: int = 0
+    users: list[UserOut] = Field(default_factory=list)
+
+
+class GrantPut(BaseModel):
+    resource: Literal["milvus_database", "neo4j_database", "bucket"]
+    name: str = Field(min_length=1, max_length=255)
+    write: bool = False
+
+
+class GrantOut(BaseModel):
+    resource: str
+    name: str
+    write: bool = False
+
+
+class GrantPage(BaseModel):
+    subject: str
+    count: int = 0
+    grants: list[GrantOut] = Field(default_factory=list)
+
+
+class QuotaPut(BaseModel):
+    window_secs: int = Field(default=3600, ge=1, le=31_536_000)
+    max_calls: int = Field(default=200, ge=0, le=1_000_000)
+
+
+class QuotaOut(BaseModel):
+    subject: str
+    window_secs: int = 3600
+    max_calls: int = 200
+    explicit: bool = False
+    used: int = 0
+
+
+class DeletedOut(BaseModel):
+    subject: str
+    deleted: bool = True
+
+
+class GrantRemoved(BaseModel):
+    subject: str
+    resource: str
+    name: str
+    removed: bool = True
+
+
+class QuotaRemoved(BaseModel):
+    subject: str
+    quota_removed: bool = True
+
+
 class AuditPage(BaseModel):
     count: int = 0
     entries: list[AuditEntry] = Field(default_factory=list)
@@ -168,6 +240,12 @@ class RestContext:
     vector: VectorStore
     objects: Any  # ObjectStore, imported lazily to keep startup cheap
     graph: Any    # GraphStore, same reason
+    # Access control is optional so the many existing tests can build a context
+    # without one; `None` means "single-user deployment", where every caller is
+    # the configured owner. `rest_context()` always supplies a real store.
+    access: Any = None
+    policies: Any = None
+    limiter: Any = None
 
 
 def _json(model: BaseModel, status: int = 200) -> JSONResponse:
@@ -190,6 +268,135 @@ def _require(caller: Caller, scope: str) -> None:
         raise RestError(403, "insufficient_scope",
                         f"this credential has {caller.scope_text or 'no scopes'}; "
                         f"{scope} is required")
+
+
+# ----------------------------------------------------------- authorization
+def _role_of(ctx: RestContext, caller: Caller) -> str:
+    """The caller's role, or `admin` when no access store is configured.
+
+    A gateway with no `access` store is a single-user deployment: the one token
+    is the owner. Making that explicit here keeps every handler free of
+    `if access is None` branches.
+    """
+    if ctx.access is None:
+        return ROLE_ADMIN
+    user = ctx.access.get_user(caller.subject) if caller.subject else None
+    if user is None or not user.enabled:
+        # An unknown or disabled subject is *not* an admin. Defaulting the other
+        # way would invert the whole model the moment a token outlives its user.
+        return ROLE_MEMBER
+    return user.role
+
+
+def _is_admin(ctx: RestContext, caller: Caller) -> bool:
+    return _role_of(ctx, caller) == ROLE_ADMIN
+
+
+def _milvus_default(settings: Settings) -> str:
+    raw = (settings.milvus_database or "").strip()
+    return raw or "default"
+
+
+def _authorize(ctx: RestContext, caller: Caller, resource: str, name: str,
+               *, write: bool) -> None:
+    """Refuse a resource the caller was not granted.
+
+    Admins reach everything. A member must have an explicit grant for this
+    exact name; a missing grant is a 403 and not a fallback to the default
+    resource, because "I forgot the parameter" must not silently land in
+    somebody else's data.
+    """
+    if not name:
+        raise RestError(400, "invalid_request",
+                        f"{resource} is required for a member credential")
+    if _is_admin(ctx, caller):
+        return
+    if ctx.access is None:  # defensive: `_role_of` already returned admin
+        return
+    if not ctx.access.can_access(caller.subject, resource, name, write=write):
+        metrics.AUTH_FAILURES.labels(reason="resource_not_granted").inc()
+        raise RestError(
+            403, "insufficient_scope",
+            f"this credential has no {'write' if write else 'read'} access to "
+            f"{resource} {name!r}",
+            detail={"resource": resource, "name": name, "write": write})
+
+
+def _requested_name(request: Request, resource: str,
+                    settings: Settings) -> str:
+    """Which resource instance this request targets.
+
+    Admins may omit it and get the configured default. Members must name one:
+    see `_authorize`, which rejects an empty name for a member.
+    """
+    raw = request.query_params.get("database") if resource != RESOURCE_BUCKET \
+        else request.query_params.get("bucket")
+    if raw:
+        return raw
+    if resource == RESOURCE_BUCKET:
+        return settings.minio_bucket
+    if resource == RESOURCE_MILVUS_DB:
+        return _milvus_default(settings)
+    if resource == RESOURCE_NEO4J_DB:
+        return settings.neo4j_database
+    return ""
+
+
+def _apply_presentation(ctx: RestContext, caller: Caller, response: Response,
+                        resource: str | None) -> Response:
+    """Hide fields and redact words in a JSON body.
+
+    Done here rather than in `_json()` because that helper has no caller and no
+    context. Rewriting the body means reading it back: every response in this
+    surface is small (the large ones are presigned downloads that never reach
+    here), so the copy is cheaper than threading a policy object through every
+    handler.
+    """
+    if ctx.policies is None or resource is None:
+        return response
+    body = getattr(response, "body", None)
+    if not isinstance(body, (bytes, bytearray)) or not body:
+        return response
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError):
+        return response
+    if not isinstance(payload, (dict, list)):
+        return response
+    policy = ctx.policies.policy_for(_role_of(ctx, caller))
+    projected = policy.redact(policy.project(payload, resource))
+    if projected == payload:
+        return response
+    response.body = json.dumps(projected, ensure_ascii=False).encode("utf-8")
+    response.headers["content-length"] = str(len(response.body))
+    return response
+
+
+def _check_rate(ctx: RestContext, caller: Caller) -> None:
+    """Enforce the caller's quota, if any.
+
+    Admin is exempt unless a quota row exists for it: an operator debugging an
+    outage should not be locked out by their own limiter, but an operator who
+    configured one for themselves means it.
+    """
+    if ctx.access is None or ctx.limiter is None or not caller.subject:
+        return
+    window, limit = ctx.access.quota(caller.subject)
+    if limit <= 0:
+        return
+    if _is_admin(ctx, caller) and not ctx.access.has_quota_row(caller.subject):
+        return
+    decision = ctx.limiter.hit(caller.subject, window_secs=window, max_calls=limit)
+    if decision.allowed:
+        return
+    metrics.AUTH_FAILURES.labels(reason="rate_limited").inc()
+    raise RestError(
+        429, "too_many_requests",
+        f"rate limit exceeded: {decision.used} calls in a {window}s window "
+        f"(limit {decision.limit})",
+        detail={"limit": decision.limit, "window_secs": window,
+                "used": decision.used, "reset_at": decision.reset_at,
+                "retry_after": decision.retry_after})
 
 
 def _reject_bucket_shaped_key(key: str, method: str) -> None:
@@ -278,11 +485,17 @@ def _audit(ctx: RestContext, request: Request, *, server: str, tool: str,
 
 
 def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
-           handler: Callable[[Request, RestContext, Caller], Awaitable[Response]]) -> Route:
+           handler: Callable[[Request, RestContext, Caller], Awaitable[Response]],
+           resource: str | None = None) -> Route:
     """Wrap a handler with auth, error mapping, metrics and the audit trail.
 
     Doing it here rather than in each handler is what keeps the REST surface
     auditable to the same standard as the MCP one.
+
+    `resource` names the database/bucket kind this route operates on. When set,
+    the resource-level grant is checked here — *before* the handler, so no
+    code path can reach a backend without passing the gate. Routes that span
+    resources (the health listing) pass `None` and filter in the handler.
     """
 
     async def endpoint(request: Request) -> Response:
@@ -295,12 +508,23 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
         status, error = metrics.STATUS_OK, ""
         try:
             _require(caller, scope)
+            _check_rate(ctx, caller)
+            if resource is not None:
+                name = _requested_name(request, resource, ctx.settings)
+                _authorize(ctx, caller, resource, name,
+                           write=request.method not in ("GET", "HEAD"))
             response = await handler(request, ctx, caller)
         except RestError as exc:
             status = (metrics.STATUS_DENIED if exc.status == 403
                       else metrics.STATUS_ERROR)
             error = exc.message
             response = _error(exc.status, exc.error, exc.message, exc.detail)
+            # A 429 is only actionable with a wait time; RFC 9110 requires the
+            # header, and a client that has to guess backs off badly.
+            if exc.status == 429:
+                retry = (exc.detail or {}).get("retry_after")
+                if retry:
+                    response.headers["Retry-After"] = str(int(retry))
         except (CollectionNotFound, ObjectNotFound, BucketNotFound) as exc:
             status, error = metrics.STATUS_ERROR, str(exc)
             response = _error(404, "not_found", str(exc))
@@ -317,6 +541,11 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
         except Exception as exc:  # noqa: BLE001 - reported, not swallowed
             status, error = metrics.STATUS_CRASH, f"{type(exc).__name__}: {exc}"
             response = _error(502, "upstream_error", f"{type(exc).__name__}: {exc}")
+        # Presentation is applied last, to the finished body: an error body is
+        # projected too, so a member never learns a field name from a 200 it was
+        # not going to receive. Only a JSON object can be projected; a 204 or a
+        # streaming response passes through untouched.
+        response = _apply_presentation(ctx, caller, response, resource)
         # Audited once, after the response exists: the error branches used to
         # log before building one, so `bytes_out` could never be known.
         _audit(ctx, request, server=server, tool=tool, status=status,
@@ -355,7 +584,7 @@ def routes(settings: Settings | None = None) -> list[Route]:
 
     def vector_routes() -> list[Route]:
         async def collections(request, c, caller) -> Response:
-            client = c.vector.client(timeout=10)
+            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=10)
             payload = c.vector.list_collections(client)
             return _json(vector_contracts.CollectionList.model_validate(payload))
 
@@ -364,20 +593,20 @@ def routes(settings: Settings | None = None) -> list[Route]:
             name = validation.collection_name(body.collection)
             if body.dimension < 1 or body.dimension > 65536:
                 raise RestError(422, "invalid_request", "dimension must be between 1 and 65536")
-            client = c.vector.client(timeout=20)
+            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=20)
             payload = c.vector.ensure_collection(client, name, body.dimension)
             return _json(vector_contracts.EnsureCollectionResult.model_validate(payload),
                          status=201 if payload.get("created") else 200)
 
         async def describe(request, c, caller) -> Response:
             name = validation.collection_name(request.path_params["collection"])
-            client = c.vector.client(timeout=10)
+            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=10)
             payload = c.vector.describe(client, name)
             return _json(vector_contracts.CollectionInfo.model_validate(payload))
 
         async def drop_collection(request, c, caller) -> Response:
             name = validation.collection_name(request.path_params["collection"])
-            client = c.vector.client(timeout=20)
+            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=20)
             payload = c.vector.drop_collection(client, name)
             return _json(vector_contracts.DropCollectionResult.model_validate(payload))
 
@@ -386,7 +615,7 @@ def routes(settings: Settings | None = None) -> list[Route]:
             name = validation.collection_name(body.collection)
             distance = validation.bounded_top_k(body.top_k)
             vector = validation.decode_query_vector(body.query_vector)
-            client = c.vector.client(timeout=15)
+            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=15)
             chunks = c.vector.search(client, collection=name, query_vectors=[vector],
                                      top_k=distance, filter=body.filter)
             payload = {"chunks": chunks, "total": len(chunks),
@@ -397,7 +626,7 @@ def routes(settings: Settings | None = None) -> list[Route]:
         async def list_chunks(request, c, caller) -> Response:
             name = validation.collection_name(request.path_params["collection"])
             doc = validation.document_id(request.path_params["document_id"])
-            client = c.vector.client(timeout=20)
+            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=20)
             chunks = c.vector.document_chunks(client, name, doc)
             return _json(vector_contracts.DocumentChunks.model_validate(
                 {"collection": name, "document_id": doc, "count": len(chunks),
@@ -423,7 +652,7 @@ def routes(settings: Settings | None = None) -> list[Route]:
                 raise RestError(422, "invalid_request",
                                 f"{len(body.chunks)} chunks but {len(body.sections)} sections")
             vectors = validation.decode_vectors(body.vectors)
-            client = c.vector.client(timeout=30)
+            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=30)
             payload = c.vector.upsert_chunks(
                 client, collection=name, document_id=doc, chunks=body.chunks,
                 vectors=vectors, title=body.title, url=body.url,
@@ -435,7 +664,7 @@ def routes(settings: Settings | None = None) -> list[Route]:
         async def delete_chunks(request, c, caller) -> Response:
             name = validation.collection_name(request.path_params["collection"])
             doc = validation.document_id(request.path_params["document_id"])
-            client = c.vector.client(timeout=20)
+            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=20)
             payload = c.vector.delete_chunks(client, collection=name, document_id=doc)
             return _json(vector_contracts.DeleteResult.model_validate(payload))
 
@@ -447,33 +676,33 @@ def routes(settings: Settings | None = None) -> list[Route]:
             for item in body.items:
                 if not isinstance(item, dict) or not item.get("chunk_id"):
                     raise RestError(422, "invalid_request", "each item needs a chunk_id")
-            client = c.vector.client(timeout=30)
+            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=30)
             payload = c.vector.backfill_metadata(
                 client, collection=name, document_id=doc, items=body.items)
             return _json(vector_contracts.BackfillResult.model_validate(payload))
 
         return [
             _route("/vector/collections", ["GET"], SCOPE_READ, SERVER_VECTOR,
-                   "collections_list", collections),
+                   "collections_list", collections, resource=RESOURCE_MILVUS_DB),
             _route("/vector/collections/{collection}/chunks/backfill", ["POST"],
-                   SCOPE_WRITE, SERVER_VECTOR, "chunks_backfill_meta", backfill),
+                   SCOPE_WRITE, SERVER_VECTOR, "chunks_backfill_meta", backfill, resource=RESOURCE_MILVUS_DB),
             _route("/vector/collections", ["POST"], SCOPE_WRITE, SERVER_VECTOR,
-                   "collection_ensure", create_collection),
+                   "collection_ensure", create_collection, resource=RESOURCE_MILVUS_DB),
             _route("/vector/collections/{collection}", ["GET"], SCOPE_READ, SERVER_VECTOR,
-                   "collection_describe", describe),
+                   "collection_describe", describe, resource=RESOURCE_MILVUS_DB),
             # Declared before `{collection}/documents/...`: a drop and a chunk
             # delete have different path shapes, but keeping the collection-level
             # routes together makes the danger obvious in one place.
             _route("/vector/collections/{collection}", ["DELETE"], SCOPE_WRITE,
-                   SERVER_VECTOR, "collection_drop", drop_collection),
+                   SERVER_VECTOR, "collection_drop", drop_collection, resource=RESOURCE_MILVUS_DB),
             _route("/vector/chunks/search", ["POST"], SCOPE_READ, SERVER_VECTOR,
-                   "chunks_search", search),
+                   "chunks_search", search, resource=RESOURCE_MILVUS_DB),
             _route("/vector/collections/{collection}/documents/{document_id}/chunks",
-                   ["GET"], SCOPE_READ, SERVER_VECTOR, "chunks_list", list_chunks),
+                   ["GET"], SCOPE_READ, SERVER_VECTOR, "chunks_list", list_chunks, resource=RESOURCE_MILVUS_DB),
             _route("/vector/collections/{collection}/documents/{document_id}/chunks",
-                   ["PUT"], SCOPE_WRITE, SERVER_VECTOR, "chunks_upsert", put_chunks),
+                   ["PUT"], SCOPE_WRITE, SERVER_VECTOR, "chunks_upsert", put_chunks, resource=RESOURCE_MILVUS_DB),
             _route("/vector/collections/{collection}/documents/{document_id}",
-                   ["DELETE"], SCOPE_WRITE, SERVER_VECTOR, "chunks_delete", delete_chunks),
+                   ["DELETE"], SCOPE_WRITE, SERVER_VECTOR, "chunks_delete", delete_chunks, resource=RESOURCE_MILVUS_DB),
         ]
 
     def object_routes() -> list[Route]:
@@ -564,24 +793,24 @@ def routes(settings: Settings | None = None) -> list[Route]:
 
         return [
             _route("/objects", ["GET"], SCOPE_READ, SERVER_OBJECT,
-                   "object_list", list_objects),
+                   "object_list", list_objects, resource=RESOURCE_BUCKET),
             # Declared before the catch-all `{key:path}` routes: a prefix delete
             # and a key delete share a path shape, and Starlette matches in
             # declaration order.
             _route("/objects", ["DELETE"], SCOPE_WRITE, SERVER_OBJECT,
-                   "object_remove_prefix", remove_prefix),
+                   "object_remove_prefix", remove_prefix, resource=RESOURCE_BUCKET),
             _route("/objects/buckets", ["POST"], SCOPE_WRITE, SERVER_OBJECT,
-                   "bucket_ensure", ensure_bucket),
+                   "bucket_ensure", ensure_bucket, resource=RESOURCE_BUCKET),
             _route("/objects/{key:path}/presign", ["POST"], SCOPE_WRITE,
-                   SERVER_OBJECT, "object_presign", presign),
+                   SERVER_OBJECT, "object_presign", presign, resource=RESOURCE_BUCKET),
             _route("/objects/{key:path}", ["PUT"], SCOPE_WRITE, SERVER_OBJECT,
-                   "object_put", put_object),
+                   "object_put", put_object, resource=RESOURCE_BUCKET),
             _route("/objects/{key:path}", ["GET"], SCOPE_READ, SERVER_OBJECT,
-                   "object_get", get_object),
+                   "object_get", get_object, resource=RESOURCE_BUCKET),
             _route("/objects/{key:path}", ["HEAD"], SCOPE_READ, SERVER_OBJECT,
-                   "object_stat", stat_object),
+                   "object_stat", stat_object, resource=RESOURCE_BUCKET),
             _route("/objects/{key:path}", ["DELETE"], SCOPE_WRITE, SERVER_OBJECT,
-                   "object_remove", delete_object),
+                   "object_remove", delete_object, resource=RESOURCE_BUCKET),
         ]
 
     def graph_routes() -> list[Route]:
@@ -590,7 +819,8 @@ def routes(settings: Settings | None = None) -> list[Route]:
 
         async def node_get(request, c, caller) -> Response:
             entity_id = validation.entity_id(request.path_params["entity_id"])
-            node = c.graph.get_node(entity_id)
+            node = c.graph.get_node(
+                entity_id, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
             if node is None:
                 raise RestError(404, "not_found",
                                 f"no node with entity_id {entity_id!r}")
@@ -601,21 +831,24 @@ def routes(settings: Settings | None = None) -> list[Route]:
                 entity_type=request.query_params.get("entity_type", ""),
                 limit=validation.bounded_limit(
                     int(request.query_params.get("limit", 100))),
-                cursor=request.query_params.get("cursor", ""))
+                cursor=request.query_params.get("cursor", ""),
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
             return _json(graph_contracts.GraphNodeList.model_validate(payload))
 
         async def edges_list(request, c, caller) -> Response:
             payload = c.graph.list_edges(
                 limit=validation.bounded_limit(
                     int(request.query_params.get("limit", 100))),
-                cursor=request.query_params.get("cursor", ""))
+                cursor=request.query_params.get("cursor", ""),
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
             return _json(graph_contracts.GraphEdgeList.model_validate(payload))
 
         async def neighbors(request, c, caller) -> Response:
             entity_id = validation.entity_id(request.path_params["entity_id"])
             payload = c.graph.neighbors(
                 entity_id, limit=validation.bounded_limit(
-                    int(request.query_params.get("limit", 100))))
+                    int(request.query_params.get("limit", 100))),
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
             return _json(graph_contracts.NeighborList.model_validate(payload))
 
         async def subgraph(request, c, caller) -> Response:
@@ -623,7 +856,8 @@ def routes(settings: Settings | None = None) -> list[Route]:
             depth = validation.bounded_depth(int(request.query_params.get("depth", 1)))
             limit = validation.bounded_limit(
                 int(request.query_params.get("limit", 200)), maximum=1000)
-            payload = c.graph.subgraph(entity_id, depth=depth, limit=limit)
+            payload = c.graph.subgraph(entity_id, depth=depth, limit=limit,
+                                        database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
             return _json(graph_contracts.GraphSubgraph.model_validate(payload))
 
         async def search(request, c, caller) -> Response:
@@ -631,14 +865,14 @@ def routes(settings: Settings | None = None) -> list[Route]:
                 request.query_params.get("q", ""), "q", 512)
             limit = validation.bounded_limit(
                 int(request.query_params.get("limit", 20)), maximum=100)
-            payload = c.graph.search(query, limit=limit)
+            payload = c.graph.search(query, limit=limit, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
             return _json(graph_contracts.GraphSearchResult.model_validate(payload))
 
         async def nodes_upsert(request, c, caller) -> Response:
             body: GraphNodesWrite = await _body(request, GraphNodesWrite)
             parsed = [graph_contracts.NodeUpsert.model_validate(n).model_dump()
                       for n in body.nodes]
-            written = c.graph.upsert_nodes(parsed)
+            written = c.graph.upsert_nodes(parsed, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
             return _json(graph_contracts.GraphWriteResult(
                 workspace=c.settings.graph_workspace, nodes_written=written))
 
@@ -646,13 +880,13 @@ def routes(settings: Settings | None = None) -> list[Route]:
             body: GraphEdgesWrite = await _body(request, GraphEdgesWrite)
             parsed = [graph_contracts.EdgeUpsert.model_validate(e).model_dump()
                       for e in body.edges]
-            written = c.graph.upsert_edges(parsed)
+            written = c.graph.upsert_edges(parsed, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
             return _json(graph_contracts.GraphWriteResult(
                 workspace=c.settings.graph_workspace, edges_written=written))
 
         async def node_delete(request, c, caller) -> Response:
             entity_id = validation.entity_id(request.path_params["entity_id"])
-            removed = c.graph.delete_node(entity_id)
+            removed = c.graph.delete_node(entity_id, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
             return _json(graph_contracts.GraphDeleteResult(
                 workspace=c.settings.graph_workspace, removed=removed))
 
@@ -660,23 +894,23 @@ def routes(settings: Settings | None = None) -> list[Route]:
             _route("/graph/health", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "health", health_graph),
             _route("/graph/nodes", ["GET"], SCOPE_READ, SERVER_GRAPH,
-                   "graph_nodes_list", nodes_list),
+                   "graph_nodes_list", nodes_list, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes", ["POST"], SCOPE_WRITE, SERVER_GRAPH,
-                   "graph_nodes_upsert", nodes_upsert),
+                   "graph_nodes_upsert", nodes_upsert, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}", ["GET"], SCOPE_READ, SERVER_GRAPH,
-                   "graph_node_get", node_get),
+                   "graph_node_get", node_get, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}", ["DELETE"], SCOPE_WRITE, SERVER_GRAPH,
-                   "graph_node_delete", node_delete),
+                   "graph_node_delete", node_delete, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}/neighbors", ["GET"], SCOPE_READ,
-                   SERVER_GRAPH, "graph_neighbors", neighbors),
+                   SERVER_GRAPH, "graph_neighbors", neighbors, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}/subgraph", ["GET"], SCOPE_READ,
-                   SERVER_GRAPH, "graph_subgraph", subgraph),
+                   SERVER_GRAPH, "graph_subgraph", subgraph, resource=RESOURCE_NEO4J_DB),
             _route("/graph/edges", ["GET"], SCOPE_READ, SERVER_GRAPH,
-                   "graph_edges_list", edges_list),
+                   "graph_edges_list", edges_list, resource=RESOURCE_NEO4J_DB),
             _route("/graph/edges", ["POST"], SCOPE_WRITE, SERVER_GRAPH,
-                   "graph_edges_upsert", edges_upsert),
+                   "graph_edges_upsert", edges_upsert, resource=RESOURCE_NEO4J_DB),
             _route("/graph/search", ["GET"], SCOPE_READ, SERVER_GRAPH,
-                   "graph_search", search),
+                   "graph_search", search, resource=RESOURCE_NEO4J_DB),
         ]
 
     def audit_routes() -> list[Route]:
@@ -698,6 +932,135 @@ def routes(settings: Settings | None = None) -> list[Route]:
                    audit_list),
         ]
 
+
+    def admin_routes() -> list[Route]:
+        """User, grant and quota management. Every route needs `rag:admin`."""
+
+        async def list_users(request, c, caller) -> Response:
+            users = c.access.list_users() if c.access else []
+            return _json(UserPage.model_validate({
+                "count": len(users),
+                "users": [UserOut(subject=u.subject, display_name=u.display_name,
+                                  role=u.role, enabled=u.enabled).model_dump()
+                          for u in users]}))
+
+        async def put_user(request, c, caller) -> Response:
+            if c.access is None:
+                raise RestError(503, "unavailable",
+                                "access control is not configured on this gateway")
+            body: UserCreate = await _body(request, UserCreate)
+            user = c.access.put_user(body.subject, role=body.role,
+                                     display_name=body.display_name,
+                                     password=body.password, enabled=body.enabled)
+            return _json(UserOut(subject=user.subject, display_name=user.display_name,
+                                 role=user.role, enabled=user.enabled), status=201)
+
+        async def delete_user(request, c, caller) -> Response:
+            if c.access is None:
+                raise RestError(503, "unavailable",
+                                "access control is not configured on this gateway")
+            subject = request.path_params["subject"]
+            # Deleting yourself would lock the operator out of the only surface
+            # that can recreate an admin.
+            if subject == caller.subject:
+                raise RestError(422, "invalid_request",
+                                "refusing to delete the calling user; ask another "
+                                "admin to remove this account")
+            if not c.access.delete_user(subject):
+                raise RestError(404, "not_found", f"no such user: {subject}")
+            return _json(DeletedOut(subject=subject))
+
+        async def list_grants(request, c, caller) -> Response:
+            if c.access is None:
+                raise RestError(503, "unavailable",
+                                "access control is not configured on this gateway")
+            subject = request.path_params["subject"]
+            grants = c.access.grants(subject)
+            return _json(GrantPage.model_validate({
+                "subject": subject, "count": len(grants),
+                "grants": [GrantOut(resource=g.resource, name=g.name,
+                                    write=g.write).model_dump() for g in grants]}))
+
+        async def put_grant(request, c, caller) -> Response:
+            if c.access is None:
+                raise RestError(503, "unavailable",
+                                "access control is not configured on this gateway")
+            subject = request.path_params["subject"]
+            if c.access.get_user(subject) is None:
+                raise RestError(404, "not_found", f"no such user: {subject}")
+            body: GrantPut = await _body(request, GrantPut)
+            c.access.set_grant(subject, body.resource, body.name, write=body.write)
+            metrics.AUTH_FAILURES.labels(reason="grant_changed").inc()
+            return _json(GrantOut(resource=body.resource, name=body.name,
+                                  write=body.write), status=201)
+
+        async def delete_grant(request, c, caller) -> Response:
+            if c.access is None:
+                raise RestError(503, "unavailable",
+                                "access control is not configured on this gateway")
+            subject = request.path_params["subject"]
+            resource = request.path_params["resource"]
+            name = request.query_params.get("name", "")
+            if not name:
+                raise RestError(422, "invalid_request",
+                                "`name` is required to remove a grant")
+            if not c.access.remove_grant(subject, resource, name):
+                raise RestError(404, "not_found",
+                                f"no grant of {resource} {name!r} for {subject}")
+            return _json(GrantRemoved(subject=subject, resource=resource,
+                                      name=name))
+
+        async def get_quota(request, c, caller) -> Response:
+            if c.access is None:
+                raise RestError(503, "unavailable",
+                                "access control is not configured on this gateway")
+            subject = request.path_params["subject"]
+            window, limit = c.access.quota(subject)
+            return _json(QuotaOut(subject=subject, window_secs=window,
+                                  max_calls=limit,
+                                  explicit=c.access.has_quota_row(subject)))
+
+        async def put_quota(request, c, caller) -> Response:
+            if c.access is None:
+                raise RestError(503, "unavailable",
+                                "access control is not configured on this gateway")
+            subject = request.path_params["subject"]
+            if c.access.get_user(subject) is None:
+                raise RestError(404, "not_found", f"no such user: {subject}")
+            body: QuotaPut = await _body(request, QuotaPut)
+            c.access.set_quota(subject, window_secs=body.window_secs,
+                               max_calls=body.max_calls)
+            return _json(QuotaOut(subject=subject, window_secs=body.window_secs,
+                                  max_calls=body.max_calls, explicit=True))
+
+        async def delete_quota(request, c, caller) -> Response:
+            if c.access is None:
+                raise RestError(503, "unavailable",
+                                "access control is not configured on this gateway")
+            subject = request.path_params["subject"]
+            c.access.delete_quota(subject)
+            return _json(QuotaRemoved(subject=subject))
+
+        admin = SCOPE_ADMIN
+        return [
+            _route("/users", ["GET"], admin, "gateway", "users_list", list_users),
+            _route("/users", ["POST"], admin, "gateway", "users_put", put_user),
+            _route("/users/{subject}", ["DELETE"], admin, "gateway",
+                   "users_delete", delete_user),
+            _route("/users/{subject}/grants", ["GET"], admin, "gateway",
+                   "grants_list", list_grants),
+            _route("/users/{subject}/grants", ["PUT"], admin, "gateway",
+                   "grants_put", put_grant),
+            _route("/users/{subject}/grants/{resource}", ["DELETE"], admin,
+                   "gateway", "grants_delete", delete_grant),
+            _route("/users/{subject}/quota", ["GET"], admin, "gateway",
+                   "quota_get", get_quota),
+            _route("/users/{subject}/quota", ["PUT"], admin, "gateway",
+                   "quota_put", put_quota),
+            _route("/users/{subject}/quota", ["DELETE"], admin, "gateway",
+                   "quota_delete", delete_quota),
+        ]
+
     async def openapi_doc(request: Request, ctx: RestContext, _caller: Caller) -> Response:
         return JSONResponse(openapi(ctx.settings))
 
@@ -713,6 +1076,7 @@ def routes(settings: Settings | None = None) -> list[Route]:
         *object_routes(),
         *graph_routes(),
         *audit_routes(),
+        *admin_routes(),
         # Last, so every real route above wins. Without it Starlette answers an
         # unknown `/v1/...` with a `text/plain` "Not Found", and a generated
         # client that calls `.json()` raises instead of reporting the error.
@@ -984,6 +1348,15 @@ def rest_context(settings: Settings | None = None) -> RestContext:
     from rag_store.graph.service import GraphStore
     from rag_store.object.service import ObjectStore
 
+    from rag_store.gateway.access import AccessStore
+    from rag_store.gateway.presentation import PolicyStore
+    from rag_store.gateway.ratelimit import build_rate_limiter
+
+    access_database = settings.audit_database.with_name("access.sqlite3")
+    access = AccessStore(access_database)
     return RestContext(settings=settings, audit=AuditLog(settings.audit_database),
                        vector=VectorStore(settings), objects=ObjectStore(settings),
-                       graph=GraphStore(settings))
+                       graph=GraphStore(settings), access=access,
+                       policies=PolicyStore(access),
+                       limiter=build_rate_limiter(access_database,
+                                                  enabled=settings.rate_limit_enabled))

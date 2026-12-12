@@ -103,6 +103,9 @@ class Settings:
     # unless asked for, so a plain gateway does not pay for session managers.
     rest_enabled: bool = _bool("RAG_STORE_REST_ENABLED", True)
     mcp_enabled: bool = _bool("RAG_STORE_MCP_ENABLED", False)
+    # Soft rate limiting lives in SQLite beside the audit trail. Off by default
+    # for a single-user deployment, where a quota would be noise.
+    rate_limit_enabled: bool = _bool("RAG_STORE_RATE_LIMIT_ENABLED", False)
     # Binding a non-loopback interface is allowed only when explicitly opted in:
     # the gateway terminates bearer tokens and an unencrypted consent form, so
     # container deployments must put TLS in front. See `gateway.main` for the

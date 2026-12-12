@@ -51,28 +51,53 @@ class VectorStore:
                  endpoints: StorageEndpoints | None = None):
         self.settings = settings or load_settings()
         self.endpoints = endpoints or StorageEndpoints(self.settings)
+        # Milvus opens a connection per client and, with `ensure_database`,
+        # probes the database on the way in. Opening one per request would add
+        # that round trip to every call, so they are cached by database name.
+        self._clients: dict[str, MilvusClient] = {}
+
+    def close(self) -> None:
+        for client in self._clients.values():
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+        self._clients.clear()
 
     # ------------------------------------------------------------ client
-    def client(self, *, timeout: float | None = None,
+    def client(self, *, database: str | None = None,
+               timeout: float | None = None,
                ensure_database: bool = True) -> MilvusClient:
-        database = self.endpoints.milvus_database()
+        """A client for one database.
+
+        `database` is the isolation unit: a caller authorized for `db_a` must
+        never reach `db_b`, and that check happens above this method. Passing
+        `None` means "the configured default", which is the admin path.
+        """
+        name = database or self.endpoints.milvus_database() or "default"
+        if timeout is None:
+            cached = self._clients.get(name)
+            if cached is not None:
+                return cached
         kwargs: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
         token = self.settings.milvus_token or None
         uri = self.endpoints.milvus_uri()
-        client = MilvusClient(uri=uri, token=token, db_name=database or "default", **kwargs)
-        if database and ensure_database:
+        client = MilvusClient(uri=uri, token=token, db_name=name, **kwargs)
+        if name != "default" and ensure_database:
             try:
                 client.list_collections()
             except Exception as exc:
                 # The database may simply not exist yet: create it, then reconnect.
-                logger.warning("Milvus database %r unavailable (%s); creating", database, exc)
+                logger.warning("Milvus database %r unavailable (%s); creating", name, exc)
                 root = MilvusClient(uri=uri, token=token, **kwargs)
                 try:
-                    root.create_database(database, **kwargs)
+                    root.create_database(name, **kwargs)
                 except Exception as create_exc:
                     logger.warning("Milvus database creation skipped name=%s error=%s",
-                                   database, create_exc)
-                client = MilvusClient(uri=uri, token=token, db_name=database, **kwargs)
+                                   name, create_exc)
+                client = MilvusClient(uri=uri, token=token, db_name=name, **kwargs)
+        if timeout is None:
+            self._clients[name] = client
         return client
 
     # -------------------------------------------------------- collections

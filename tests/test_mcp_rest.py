@@ -158,10 +158,10 @@ class FakeGraphStore:
                 "workspace": "base", "node_count": len(self.nodes),
                 "edge_count": len(self.edges), "error": None}
 
-    def get_node(self, entity_id):
+    def get_node(self, entity_id, *, database=None):
         return self.nodes.get(entity_id)
 
-    def list_nodes(self, entity_type="", limit=100, cursor=""):
+    def list_nodes(self, entity_type="", limit=100, cursor="", database=None):
         items = sorted(self.nodes.values(), key=lambda n: n["entity_id"])
         if entity_type:
             items = [n for n in items if n.get("entity_type") == entity_type]
@@ -172,13 +172,13 @@ class FakeGraphStore:
                 "truncated": len(items) > limit, "next_cursor": None,
                 "nodes": page}
 
-    def list_edges(self, limit=100, cursor=""):
+    def list_edges(self, limit=100, cursor="", database=None):
         page = self.edges[:limit]
         return {"workspace": "base", "count": len(page),
                 "truncated": len(self.edges) > limit, "next_cursor": None,
                 "edges": page}
 
-    def neighbors(self, entity_id, limit=100):
+    def neighbors(self, entity_id, *, limit=100, database=None):
         out = [{"neighbor": e["target"] if e["source"] == entity_id else e["source"],
                 "direction": "out" if e["source"] == entity_id else "in",
                 "edge": e}
@@ -186,7 +186,7 @@ class FakeGraphStore:
         return {"workspace": "base", "entity_id": entity_id, "count": len(out),
                 "truncated": False, "neighbors": out}
 
-    def subgraph(self, entity_id, depth=1, limit=200):
+    def subgraph(self, entity_id, *, depth=1, limit=200, database=None):
         neighbor_ids = {e["target"] if e["source"] == entity_id else e["source"]
                         for e in self.edges if entity_id in (e["source"], e["target"])}
         nodes = [self.nodes[i] for i in ({entity_id} | neighbor_ids) if i in self.nodes]
@@ -196,7 +196,7 @@ class FakeGraphStore:
         return {"workspace": "base", "entity_id": entity_id, "depth": depth,
                 "nodes": nodes, "edges": edges, "truncated": False}
 
-    def search(self, query, limit=20):
+    def search(self, query, *, limit=20, database=None):
         hits = [{"entity_id": n["entity_id"], "score": 1.0,
                  "entity_type": n.get("entity_type", ""),
                  "description": n.get("description", "")}
@@ -204,7 +204,7 @@ class FakeGraphStore:
                 if query.lower() in n["entity_id"].lower()][:limit]
         return {"workspace": "base", "query": query, "total": len(hits), "hits": hits}
 
-    def upsert_nodes(self, nodes):
+    def upsert_nodes(self, nodes, *, database=None):
         for node in nodes:
             existing = self.nodes.get(node["entity_id"], {})
             merged = {**existing, **node}
@@ -212,11 +212,11 @@ class FakeGraphStore:
             self.nodes[node["entity_id"]] = merged
         return len(nodes)
 
-    def upsert_edges(self, edges):
+    def upsert_edges(self, edges, *, database=None):
         self.edges.extend(edges)
         return len(edges)
 
-    def delete_node(self, entity_id):
+    def delete_node(self, entity_id, *, database=None):
         existed = self.nodes.pop(entity_id, None) is not None
         self.edges = [e for e in self.edges
                       if entity_id not in (e["source"], e["target"])]

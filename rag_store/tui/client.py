@@ -370,6 +370,49 @@ class StoreClient:
             "GET", f"/graph/nodes/{quote(entity_id, safe='')}/subgraph",
             timeout=TIMEOUT_SEARCH, params={"depth": depth, "limit": limit}) or {}
 
+    # -------------------------------------------------------------- users
+    async def users(self) -> dict[str, Any]:
+        return await self._request("GET", "/users", timeout=TIMEOUT_READ) or {}
+
+    async def put_user(self, body: dict[str, Any]) -> dict[str, Any]:
+        return await self._request("POST", "/users", timeout=TIMEOUT_WRITE,
+                                   json=body) or {}
+
+    async def delete_user(self, subject: str) -> dict[str, Any]:
+        return await self._request(
+            "DELETE", f"/users/{quote(subject, safe='')}",
+            timeout=TIMEOUT_WRITE) or {}
+
+    async def grants(self, subject: str) -> dict[str, Any]:
+        return await self._request(
+            "GET", f"/users/{quote(subject, safe='')}/grants",
+            timeout=TIMEOUT_READ) or {}
+
+    async def put_grant(self, subject: str, resource: str, name: str,
+                        *, write: bool = False) -> dict[str, Any]:
+        return await self._request(
+            "PUT", f"/users/{quote(subject, safe='')}/grants",
+            timeout=TIMEOUT_WRITE,
+            json={"resource": resource, "name": name, "write": write}) or {}
+
+    async def delete_grant(self, subject: str, resource: str,
+                           name: str) -> dict[str, Any]:
+        return await self._request(
+            "DELETE", f"/users/{quote(subject, safe='')}/grants/{resource}",
+            timeout=TIMEOUT_WRITE, params={"name": name}) or {}
+
+    async def quota(self, subject: str) -> dict[str, Any]:
+        return await self._request(
+            "GET", f"/users/{quote(subject, safe='')}/quota",
+            timeout=TIMEOUT_READ) or {}
+
+    async def put_quota(self, subject: str, window_secs: int,
+                        max_calls: int) -> dict[str, Any]:
+        return await self._request(
+            "PUT", f"/users/{quote(subject, safe='')}/quota",
+            timeout=TIMEOUT_WRITE,
+            json={"window_secs": window_secs, "max_calls": max_calls}) or {}
+
     # -------------------------------------------------------------- audit
     async def audit(self, *, limit: int = 100, status: str = "",
                     tool: str = "", server: str = "") -> dict[str, Any]:

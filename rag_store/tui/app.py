@@ -19,6 +19,7 @@ from rag_store.tui.screens.audit import AuditPage
 from rag_store.tui.screens.dashboard import DashboardPage
 from rag_store.tui.screens.graph import GraphPage
 from rag_store.tui.screens.objects import ObjectPage
+from rag_store.tui.screens.users import UsersPage
 from rag_store.tui.screens.vector import VectorPage
 from rag_store.tui.widgets.confirm import ConfirmDanger
 
@@ -30,6 +31,7 @@ PAGE_TABS = {
     "tab-object": ObjectPage,
     "tab-graph": GraphPage,
     "tab-audit": AuditPage,
+    "tab-users": UsersPage,
 }
 
 
@@ -153,6 +155,8 @@ class StoreTUI(App):
                 yield GraphPage(id="graph-page")
             with TabPane("审计", id="tab-audit"):
                 yield AuditPage(id="audit-page")
+            with TabPane("用户", id="tab-users"):
+                yield UsersPage(id="users-page")
         yield Static("", id="status-bar")
 
     def on_mount(self) -> None:

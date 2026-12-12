@@ -129,8 +129,34 @@ BackendCard.card-bad {
 
 /* Every page is a Vertical mounted in a TabPane; all of them need 1fr or the
    tab body collapses to its content height. */
-#vector-page, #object-page, #graph-page, #audit-page {
+#vector-page, #object-page, #graph-page, #audit-page, #users-page {
     height: 1fr;
+}
+
+#users-main, #users-left, #users-right {
+    height: 1fr;
+}
+
+#users-left {
+    width: 40%;
+    min-width: 28;
+}
+
+#users-left DataTable, #grants, #grants-body {
+    height: 1fr;
+}
+
+#users-toolbar, #user-form, #user-actions, #grant-form, #quota-form {
+    height: auto;
+    padding: 0 1;
+}
+
+#user-form Input, #grant-form Input, #quota-form Input {
+    width: 1fr;
+}
+
+#user-form Select, #grant-form Select {
+    width: 18;
 }
 
 /* Master/detail split: the list takes the room, the detail pane is where the

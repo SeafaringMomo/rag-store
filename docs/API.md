@@ -609,6 +609,109 @@ POST /v1/graph/edges
   留空即 LightRAG 的默认 `base`。**必须与查询端一致**，否则网关读写的是一张
   应用永远看不到的图。
 
+### 5.9 用户与授权（`rag:admin`）
+
+控制"哪个外部应用能访问哪个资源"。三层，互相独立：
+
+| 层 | 作用 | 存储 |
+| --- | --- | --- |
+| 身份 | 谁在调用：`subject` + `role`（`admin` / `member`） | `users` 表 |
+| 授权 | 能访问哪个 database / bucket，能否写 | `grants` 表 |
+| 配额 | 一段时间内的调用次数 | `quotas` 表 |
+
+**资源类型固定三种**，对应三个后端真实提供的隔离单元：
+
+| `resource` | 对应 | 说明 |
+| --- | --- | --- |
+| `milvus_database` | Milvus 的 database | |
+| `neo4j_database` | Neo4j 的 database | |
+| `bucket` | MinIO 的 bucket | **MinIO 没有 database 层**，bucket 就是它的隔离单元 |
+
+#### 用户
+
+```
+GET    /v1/users                      # 列出
+POST   /v1/users                      # 创建/更新（同名即更新）
+DELETE /v1/users/{subject}            # 删除（连同其授权与配额）
+```
+
+```json
+POST /v1/users
+{ "subject": "workbench", "role": "member", "password": "…", "enabled": true }
+```
+
+- `role`：`admin` 可访问一切且绕过授权检查；`member` 只能访问被显式授权的资源。
+- `password` 仅在 `auth_mode=oauth` 时用于同意页登录；省略则保留原密码。
+- **不能删除自己**：避免管理员把自己锁在外面（`422`）。
+
+#### 授权
+
+```
+GET    /v1/users/{subject}/grants
+PUT    /v1/users/{subject}/grants
+DELETE /v1/users/{subject}/grants/{resource}?name=
+```
+
+```json
+PUT /v1/users/workbench/grants
+{ "resource": "milvus_database", "name": "db1", "write": false }
+```
+
+- `write: false` 只允许读；写操作需要 `write: true`。
+- 授权按**精确名字**匹配，没有通配符。
+- 未授权访问返回 `403 insufficient_scope`，`detail` 里带 `resource` / `name` / `write`。
+
+#### 调用时如何指定资源
+
+| 后端 | 参数 | 缺省值 |
+| --- | --- | --- |
+| Milvus | `?database=` | `MILVUS_DATABASE`（或 `default`） |
+| Neo4j | `?database=` | `NEO4J_DATABASE` |
+| MinIO | `?bucket=` | `MINIO_BUCKET` |
+
+**缺省值同样受检查。** 普通用户不传参数时会落到配置的默认库，如果没被授权就是 `403`——不会因为"忘了写参数"而访问到别处。
+
+#### 配额
+
+```
+GET    /v1/users/{subject}/quota
+PUT    /v1/users/{subject}/quota
+DELETE /v1/users/{subject}/quota     # 回到默认
+```
+
+```json
+PUT /v1/users/workbench/quota
+{ "window_secs": 3600, "max_calls": 200 }
+```
+
+- 超出返回 `429 too_many_requests`，带 `Retry-After` 头与 `detail.reset_at`。
+- `max_calls: 0` 表示不限制。
+- **默认窗口 3600 秒、默认上限 200 次**；未显式配置时普通用户也受此限制。
+- **管理员默认豁免**；为管理员显式设置配额后才生效。
+- 实现是 SQLite 固定窗口，属**软限流**：窗口边界处最多可放过约 `2 × max_calls`，高并发下计数可能略超。这是有意的取舍，见 `rag_store/gateway/ratelimit.py`。
+
+#### 字段隐藏与脱敏
+
+第一层授权管"能不能访问"，这一层管"返回什么"。
+
+- **字段隐藏**按角色生效，默认策略：
+
+| 资源 | 普通用户看不到 |
+| --- | --- |
+| `bucket` | `etag`、`last_modified`、`presign.url` |
+| `milvus_database` | `row_count` |
+| `neo4j_database` | `description` |
+
+  可用 `field_policies` 表覆盖。字段路径支持嵌套（`presign.url`）与列表（`edges[].description`）；规则按字段名递归匹配，不必为每层都写 `[]`。
+
+- **`presign.url` 默认对普通用户隐藏**——它等于一个可直接读取字节的凭据。普通用户因此无法走预签名直连，只能通过 `GET /v1/objects/{key}` 读内联内容（受 `RAG_STORE_MAX_INLINE_KB` 限制）。
+
+- **敏感词脱敏**基于 `redaction_terms` 表，替换为 `***`。作用于自由文本字段（`description`、`error`、`content`、`title` 等），**不作用于标识符**（`entity_id`、对象 `key`）——改写标识符会让数据无法定位。多个词重叠时优先匹配最长的。
+
+**注意**：字段隐藏与脱敏是展示层控制，数据仍在库里。若外部应用能直连 MinIO/Milvus，这些规则不构成保护；它们只在经由网关访问时有效。
+
+---
+
 ### 5.8 审计（`rag:admin`）
 
 ```
@@ -795,3 +898,52 @@ test_api_document_lists_every_route` 保证新增路由必须同步写进本文�
 | `NEO4J_BATCH_SIZE` | `1000` | 图批量写的事务大小 |
 
 旧名 `MCP_*` 已不再读取；仍在使用它的部署会拿到上述默认值。
+
+## 8. 权限模型的实现说明
+
+### 数据在哪
+
+`RAG_STORE_AUDIT_DATABASE` 同目录下的 `access.sqlite3`（容器里即 `/data`）。与审计库分开是因为两者的保留策略不同：审计可以定期清理，权限不能。
+
+### 调用链
+
+```
+/v1 请求
+  → _RestAuthMiddleware     认证：token → Caller(subject, scopes)
+  → _route 包装器
+      → _require(scope)     粗粒度：rag:read / write / admin
+      → _check_rate()       配额（429）
+      → _authorize()        资源级：这个 subject 能用这个 database/bucket 吗（403）
+      → handler             调用 store，带 database/bucket 参数
+      → _apply_presentation 字段隐藏 + 敏感词脱敏
+      → _audit()            审计（含真实 bytes_in / bytes_out）
+```
+
+**顺序是有意的**：配额在授权之前，免得一次拒绝的越权请求也消耗配额；展示层在最后，因此错误响应同样受字段策略约束。
+
+### 三个后端的边界
+
+| 后端 | 隔离单元 | 实现 |
+| --- | --- | --- |
+| Milvus | database | `MilvusClient(db_name=...)`，按库缓存客户端 |
+| Neo4j | database | `session(database=...)`，driver 池共享 |
+| MinIO | **bucket** | 无 database 层；`bucket` 参数贯穿所有对象方法 |
+
+### 管理员与普通用户
+
+| | 管理员 | 普通用户 |
+| --- | --- | --- |
+| 资源访问 | 全部，无需授权 | 仅显式授权的 |
+| 缺省资源 | 用配置默认值 | 同样落到默认值，但会检查授权 |
+| 配额 | 默认豁免 | 默认 3600 秒 / 200 次 |
+| 字段可见性 | 全部 | 按 `field_policies`（默认隐藏若干） |
+| 敏感词 | 默认不脱敏 | 按 `redaction_terms` |
+
+`role` 与 `scope` 是两回事：`role` 决定能访问哪些资源，`scope` 决定能进哪些路由。一个 `role=admin` 但只有 `rag:read` 的 token 进不了 `/v1/users`——这是有意的，便于给管理员发只读凭据。
+
+### 已知限制
+
+- **软限流**：SQLite 固定窗口，边界处最多可放过约 `2 × max_calls`。
+- **展示层不是访问控制**：字段隐藏与脱敏只作用于经由网关的响应；能直连 MinIO/Milvus 的应用不受约束。
+- **`presign.url` 对普通用户隐藏**，因此普通用户无法直连大文件，只能读内联（受 `MAX_INLINE_KB` 限制）。
+- **无资源级审计细分**：审计记录 `tool` 与 `target`，不记录被访问的 database —— 加 `database` 列需要迁移。

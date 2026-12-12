@@ -9,6 +9,8 @@ from rag_store.tui.screens.audit import AuditPage
 from rag_store.tui.screens.dashboard import DashboardPage
 from rag_store.tui.screens.graph import GraphPage
 from rag_store.tui.screens.objects import ObjectPage
+from rag_store.tui.screens.users import UsersPage
 from rag_store.tui.screens.vector import VectorPage
 
-__all__ = ["AuditPage", "DashboardPage", "GraphPage", "ObjectPage", "VectorPage"]
+__all__ = ["AuditPage", "DashboardPage", "GraphPage", "ObjectPage",
+           "UsersPage", "VectorPage"]
