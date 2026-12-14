@@ -21,11 +21,11 @@
 ## 1. 快速开始
 
 ```bash
-BASE=http://127.0.0.1:8765
+BASE=https://10.63.59.6:8765               # 自带 TLS 的部署；回环调试用 http://127.0.0.1:8765
 TOKEN=$RAG_STORE_DEV_TOKEN
 
 # 连通性
-curl -s -H "Authorization: Bearer $TOKEN" $BASE/v1/health | jq
+curl -s --cacert data/pki/ca.crt -H "Authorization: Bearer $TOKEN" $BASE/v1/health | jq
 
 # 写入两个实体和一条关系
 curl -s -X POST $BASE/v1/graph/nodes -H "Authorization: Bearer $TOKEN" \
@@ -89,7 +89,7 @@ Authorization: Bearer <access_token>
 `401` 一定带 `WWW-Authenticate`，客户端据此定位授权服务器：
 
 ```
-WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://<host>/.well-known/oauth-protected-resource/v1"
+WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://10.63.59.6/.well-known/oauth-protected-resource/v1"
 ```
 
 | HTTP | `error` | 含义 |
@@ -179,8 +179,8 @@ RAG_STORE_GATEWAY_HOST=0.0.0.0
 RAG_STORE_ALLOW_PUBLIC_BIND=true
 RAG_STORE_AUTH_MODE=oauth
 RAG_STORE_TLS=auto
-RAG_STORE_TLS_HOSTS=192.168.137.96        # 证书 SAN；不填则只用主机名与回环
-RAG_STORE_PUBLIC_URL=https://192.168.137.96:8765
+RAG_STORE_TLS_HOSTS=10.63.59.6           # 证书 SAN；不填则只用主机名与回环
+RAG_STORE_PUBLIC_URL=https://10.63.59.6:8765
 ```
 
 首次启动在 `data/pki/` 生成根证书与服务端证书。把 `ca.crt` 装到每个客户端：
@@ -191,16 +191,16 @@ rag-store-pki status      # 查看 SAN 与到期日
 rag-store-pki renew       # 到期前 30 天会告警，用这个续
 ```
 
-客户端信任后 `https://192.168.137.96:8765` 直接可用。curl 测试：
+客户端信任后 `https://10.63.59.6:8765` 直接可用。curl 测试：
 
 ```bash
-curl --cacert data/pki/ca.crt https://192.168.137.96:8765/healthz
+curl --cacert data/pki/ca.crt https://10.63.59.6:8765/healthz
 ```
 
 **B. 前置反向代理** —— 适合多实例或已有 nginx/caddy 的场景：网关绑回环，
 `RAG_STORE_PUBLIC_URL` 填代理地址，`RAG_STORE_TLS=off`。
 
-> `RAG_STORE_TLS=auto` 的证书含有 IP SAN（`IP Address:192.168.137.96`），
+> `RAG_STORE_TLS=auto` 的证书含有 IP SAN（`IP Address:10.63.59.6`），
 > 不是 DNS 名——这是自签证书最常见的失败点。
 >
 > **根私钥 `ca.key` 等同最高凭据**：它能签发任意名字的证书。保持 0600、
@@ -294,15 +294,15 @@ GET /v1/health          # rag:read
   "gateway": "rag-store",
   "version": "0.2.0",
   "auth_mode": "oauth",
-  "rest_base": "https://store.example.com/v1",
-  "vector": { "status": "connected", "uri": "http://milvus:19530",
-              "database": "default", "collections": ["docs"], "error": null },
-  "object": { "status": "connected", "endpoint": "minio:9000",
-              "bucket": "documents", "bucket_ready": true,
-              "buckets": ["documents"], "error": null },
-  "graph":  { "status": "connected", "uri": "bolt://neo4j:7687",
+  "rest_base": "https://10.63.59.6:8765/v1",
+  "vector": { "status": "connected", "uri": "http://10.63.59.6:19530",
+              "database": "apptest_database", "collections": [], "error": null },
+  "object": { "status": "connected", "endpoint": "10.63.59.6:9000",
+              "bucket": "apptest-bucket", "bucket_ready": true,
+              "buckets": ["apptest-bucket"], "error": null },
+  "graph":  { "status": "connected", "uri": "bolt://10.63.59.6:7687",
               "database": "neo4j", "workspace": "base",
-              "node_count": 120, "edge_count": 340, "error": null }
+              "node_count": 2, "edge_count": 1792, "error": null }
 }
 ```
 
@@ -517,7 +517,7 @@ POST /v1/objects/documents/d1/a.pdf/presign
 
 ```json
 { "bucket": "documents", "key": "documents/d1/a.pdf",
-  "url": "http://minio:9000/...", "method": "GET", "expires_in": 900 }
+  "url": "http://10.63.59.6:9000/...", "method": "GET", "expires_in": 900 }
 ```
 
 `expires_in` 范围 60–604800 秒，缺省用 `RAG_STORE_PRESIGN_TTL`。
@@ -789,7 +789,7 @@ PUT /v1/users/workbench/quota
 # 登记：redirect_uris 必须预注册，scopes 即该客户端的权限上限
 curl -X PUT $BASE/v1/oauth/clients -H "Authorization: Bearer $ADMIN" \
   -d '{"client_id":"workbench","client_name":"RAG 工作台",
-       "redirect_uris":["http://127.0.0.1:8765/callback"],
+       "redirect_uris":["https://10.63.59.6:8765/callback"],
        "scopes":["rag:read","rag:write"]}'
 
 curl $BASE/v1/oauth/clients -H "Authorization: Bearer $ADMIN"
@@ -802,7 +802,7 @@ curl -X DELETE $BASE/v1/oauth/clients/workbench -H "Authorization: Bearer $ADMIN
 
 ```bash
 rag-store-seed-client --client-id workbench \
-  --redirect-uri http://127.0.0.1:8765/callback \
+  --redirect-uri https://10.63.59.6:8765/callback \
   --scope rag:read --scope rag:write
 ```
 

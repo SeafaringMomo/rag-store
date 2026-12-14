@@ -58,7 +58,8 @@ def _error_page(message: str, status: int = 400) -> HTMLResponse:
 
 
 def _render_consent(provider: SimpleOAuthProvider, request_id: str,
-                    pending) -> HTMLResponse:
+                    pending, *, notice: str = "",
+                    status: int = 200) -> HTMLResponse:
     # With an access store the operator signs in as a *user*, so the token's
     # identity is that account; without one the admin password is the identity.
     access_store = getattr(provider, "_access_store", None)
@@ -95,7 +96,15 @@ def _render_consent(provider: SimpleOAuthProvider, request_id: str,
     <button type="submit" name="decision" value="deny">Deny</button>
   </div>
 </form>"""
-    return _page("Authorize this client", body)
+    # A failed login re-renders this same page; the notice is part of the body
+    # *before* the response is built, because `HTMLResponse` freezes its
+    # Content-Length at construction. Patching `.body` afterwards left a stale
+    # length and uvicorn killed the connection instead of showing the form.
+    if notice:
+        body = (f'<div class="notice"><p>{escape(notice)}</p></div>' + body)
+    response = _page("Authorize this client", body)
+    response.status_code = status
+    return response
 
 
 async def consent_endpoint(provider: SimpleOAuthProvider, request: Request):
@@ -136,11 +145,8 @@ async def consent_endpoint(provider: SimpleOAuthProvider, request: Request):
         pending = provider.pending(request_id)
         if pending is None:
             return _error_page("This authorization request has expired.", status=404)
-        response = _render_consent(provider, request_id, pending)
-        response.status_code = 403
-        response.body = response.body.replace(
-            b"<h1>", f'<div class="notice"><p>{escape(str(exc))}</p></div><h1>'.encode(), 1)
-        return response
+        return _render_consent(provider, request_id, pending,
+                               notice=str(exc), status=403)
     except KeyError:
         return _error_page("This authorization request has expired.", status=404)
     return RedirectResponse(redirect, status_code=303)

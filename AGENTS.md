@@ -27,6 +27,7 @@ docs/API.md            the contract an outside team codes against
 docs/功能说明.md        what the service can do (capability overview)
 docs/TUI功能说明.md     TUI operator manual
 docs/TUI-DESIGN.md     TUI design decisions
+docs/远程访问.md        remote access: API + TUI from another machine
 tests/                 in-process contract tests (no backends needed)
 Dockerfile             two-stage build, non-root, /data volume (the release artifact)
 pyproject.toml

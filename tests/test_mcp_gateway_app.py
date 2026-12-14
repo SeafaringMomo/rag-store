@@ -227,6 +227,27 @@ def test_consent_wrong_password_rerenders_without_consuming(provider) -> None:
     assert provider.pending(request_id) is not None, "a wrong password must not spend the request"
 
 
+def test_consent_rerender_declares_the_length_it_sends(provider) -> None:
+    """The 403 re-render used to patch `.body` after the response was built.
+
+    `HTMLResponse` freezes Content-Length at construction, so the patched body
+    was longer than the declared length and uvicorn aborted the connection:
+    a mistyped password showed a blank page instead of the form. Asserting the
+    header matches what `body` actually renders pins the ordering.
+    """
+    request_id = _new_pending(provider)
+    response = TestClient(_consent_app(provider)).post(
+        "/authorize/consent",
+        data={"request_id": request_id, "decision": "approve", "password": "wrong"})
+
+    rendered = (b'<div class="notice"><p>incorrect administrator password'
+                b'</p></div>')
+    assert response.content.startswith(b"<!doctype html>")
+    assert rendered in response.content
+    # The declared length is the length of the whole document, notice included.
+    assert response.headers["content-length"] == str(len(response.content))
+
+
 def test_consent_approve_redirects_with_code(provider) -> None:
     request_id = _new_pending(provider)
     client = TestClient(_consent_app(provider), follow_redirects=False)

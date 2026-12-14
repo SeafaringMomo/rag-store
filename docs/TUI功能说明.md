@@ -7,7 +7,7 @@
 
 ```bash
 uv pip install -e '.[tui]' --python .venv/bin/python
-.venv/bin/rag-store-tui --url http://127.0.0.1:8765
+.venv/bin/rag-store-tui --url https://10.63.59.6:8765
 ```
 
 也读环境变量 `RAG_STORE_TUI_URL` / `RAG_STORE_TUI_TOKEN`。
@@ -24,6 +24,9 @@ uv pip install -e '.[tui]' --python .venv/bin/python
 
 网关自报的 `auth_mode` 显示在状态栏。TUI 不做浏览器跳转，所以 OAuth 模式
 下需要你先在别处取得 token 再粘进来。
+
+**在另一台机器上运行**（信任私有 CA、取 token、设置 `SSL_CERT_FILE`）的
+完整步骤见 [`远程访问.md`](远程访问.md)。
 
 ## 二、六个页面
 

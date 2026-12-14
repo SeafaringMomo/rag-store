@@ -21,6 +21,7 @@ rag_store/                 该仓库根目录
   docs/功能说明.md          这个服务能做什么
   docs/TUI功能说明.md       运维终端的操作手册
   docs/TUI-DESIGN.md        TUI 设计取舍
+  docs/远程访问.md          从其他服务器调 API / 跑 TUI 的步骤
   tests/                   进程内契约测试（不需要 Milvus / MinIO / Neo4j）
   Dockerfile               两阶段构建，非 root，/data 卷
   pyproject.toml
@@ -87,7 +88,7 @@ cp .env.example .env             # 填写 Milvus / MinIO / Neo4j 地址与凭据
 
 ```bash
 docker build -t rag-store .
-docker run --rm -p 127.0.0.1:8765:8765 -v rag-store-data:/data \
+docker run --rm -p 10.63.59.6:8765:8765 -v rag-store-data:/data \
   --env-file .env.rag-store rag-store
 ```
 
@@ -172,8 +173,8 @@ TLS 有两种受支持的方式：
 ```bash
 # A. 网关自带私有 CA（单机内网）
 RAG_STORE_TLS=auto
-RAG_STORE_TLS_HOSTS=192.168.137.96
-RAG_STORE_PUBLIC_URL=https://192.168.137.96:8765
+RAG_STORE_TLS_HOSTS=10.63.59.6
+RAG_STORE_PUBLIC_URL=https://10.63.59.6:8765
 
 .venv/bin/rag-store-pki ca-out --copy-to /tmp/rag-store-ca.crt   # 分发给客户端
 .venv/bin/rag-store-pki status                                   # 查 SAN 与到期日
@@ -182,7 +183,7 @@ RAG_STORE_PUBLIC_URL=https://192.168.137.96:8765
 ```bash
 # B. 反向代理终结
 RAG_STORE_TLS=off
-RAG_STORE_PUBLIC_URL=https://store.example.com
+RAG_STORE_PUBLIC_URL=https://10.63.59.6:8765
 ```
 
 > `auto` 的证书含 IP SAN，不是 DNS 名。`data/pki/ca.key` 能签发任意名字的
@@ -197,10 +198,10 @@ oauth 模式下 `RAG_STORE_PUBLIC_URL` 必须是 `https://`（回环地址可用
 
 ```
 RAG_STORE_STORAGE_MODE=gateway
-RAG_STORE_PUBLIC_URL=         # 留空则用 host:port
-RAG_STORE_GATEWAY_HOST=127.0.0.1
+RAG_STORE_PUBLIC_URL=https://10.63.59.6:8765   # 留空则用 host:port
+RAG_STORE_GATEWAY_HOST=10.63.59.6
 RAG_STORE_GATEWAY_PORT=8765
-RAG_STORE_AUTH_MODE=dev
+RAG_STORE_AUTH_MODE=oauth
 RAG_STORE_DEV_TOKEN=<与这里一致>
 RAG_STORE_MAX_INLINE_KB=1024
 ```
@@ -214,7 +215,7 @@ RAG_STORE_MAX_INLINE_KB=1024
 
 ```bash
 uv pip install -e '.[tui]' --python .venv/bin/python
-.venv/bin/rag-store-tui --url http://127.0.0.1:8765     # 或 RAG_STORE_TUI_URL
+.venv/bin/rag-store-tui --url https://10.63.59.6:8765     # 或 RAG_STORE_TUI_URL
 ```
 
 认证与 REST 相同（`RAG_STORE_TUI_TOKEN` 或登录屏输入）。六个页面：
@@ -248,7 +249,7 @@ uv pip install -e '.[tui]' --python .venv/bin/python
 
 ```bash
 .venv/bin/rag-store-seed-client --client-id workbench \
-  --redirect-uri http://127.0.0.1:8765/callback \
+  --redirect-uri https://10.63.59.6:8765/callback \
   --scope rag:read --scope rag:write
 ```
 

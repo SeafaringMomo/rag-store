@@ -149,7 +149,7 @@ def _san_names(hosts: list[str]) -> list[x509.GeneralName]:
     """IP addresses must land in `IPAddress`, not `DNSName`.
 
     This is the most common way a hand-rolled certificate fails: it is valid for
-    the name `192.168.137.96` as a *DNS label*, browsers compare against the IP
+    the name `10.63.59.6` as a *DNS label*, browsers compare against the IP
     SAN, find none, and refuse. The host is an address, not a name.
     """
     names: list[x509.GeneralName] = []

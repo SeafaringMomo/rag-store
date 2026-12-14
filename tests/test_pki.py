@@ -20,21 +20,21 @@ def _paths(tmp_path: Path):
 
 
 def test_an_ip_lands_in_the_ip_san_not_a_dns_name(tmp_path) -> None:
-    """A hand-rolled cert usually fails here: `192.168.137.96` as a DNS label
+    """A hand-rolled cert usually fails here: `10.63.59.6` as a DNS label
     is not what a client compares against its address."""
     from rag_store.gateway import pki
 
     paths = _paths(tmp_path)
     pki.create_root(paths)
-    pki.issue_server(paths, ["192.168.137.96"])
+    pki.issue_server(paths, ["10.63.59.6"])
 
     cert = x509.load_pem_x509_certificate(paths.server_cert.read_bytes())
     san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     addresses = {str(name.value) for name in san if isinstance(name, x509.IPAddress)}
     dns = {str(name.value) for name in san if isinstance(name, x509.DNSName)}
 
-    assert "192.168.137.96" in addresses
-    assert "192.168.137.96" not in dns
+    assert "10.63.59.6" in addresses
+    assert "10.63.59.6" not in dns
     # 127.0.0.1 and localhost are always included so the server also works locally.
     assert "127.0.0.1" in addresses
     assert "localhost" in dns
@@ -45,7 +45,7 @@ def test_the_server_cert_is_signed_by_the_root_and_is_not_a_ca(tmp_path) -> None
 
     paths = _paths(tmp_path)
     root = pki.create_root(paths)
-    pki.issue_server(paths, ["192.168.137.96"])
+    pki.issue_server(paths, ["10.63.59.6"])
 
     server = x509.load_pem_x509_certificate(paths.server_cert.read_bytes())
     assert server.issuer == root.subject
