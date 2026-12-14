@@ -21,13 +21,21 @@ rag_store/               Python package (import root)
   object/              MinIO backend (objects, presigned transfers)
   graph/               Neo4j backend (entities, :DIRECTED edges, traversal)
   rest/                /v1 REST/JSON surface — the primary protocol
-  gateway/             assembly, OAuth 2.1, health, optional MCP mounts
+  gateway/             assembly, OAuth 2.1, users/grants/quotas, private CA, health
+  tui/                 operator terminal (separate tool, not in the image)
 docs/API.md            the contract an outside team codes against
+docs/功能说明.md        what the service can do (capability overview)
+docs/TUI功能说明.md     TUI operator manual
+docs/TUI-DESIGN.md     TUI design decisions
 tests/                 in-process contract tests (no backends needed)
 Dockerfile             two-stage build, non-root, /data volume (the release artifact)
 pyproject.toml
 .env.example           template; `.env` is git-ignored
 ```
+
+The Chinese-named docs are the user-facing ones; `API.md` and `README.md` stay
+maintained in step with the code. `功能说明.md` is the entry point for "what can
+this do", `API.md` for exact payloads.
 
 ## Commands
 

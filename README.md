@@ -10,17 +10,23 @@
 ```
 rag_store/                 该仓库根目录
   rag_store/               Python 包
-    sdk/                  鉴权、审计、配置、Schema 校验、metrics
-    vector/               Milvus 后端（chunk 读写与检索）
-    object/               MinIO 后端（对象、列举、预签名）
-    graph/                Neo4j 后端（实体、:DIRECTED 关系、遍历）
-    rest/                 /v1 REST 表面（主协议）
-    gateway/              组装、OAuth 2.1、health、可选 MCP 挂载
-  docs/API.md             对外接口契约（REST 为主，MCP 差异单列）
-  tests/                  进程内契约测试（不需要 Milvus / MinIO / Neo4j）
-  Dockerfile              两阶段构建，非 root，/data 卷
+    sdk/                   鉴权、审计、配置、Schema 校验、metrics
+    vector/                Milvus 后端（chunk 读写与检索）
+    object/                MinIO 后端（对象、列举、预签名）
+    graph/                 Neo4j 后端（实体、:DIRECTED 关系、遍历）
+    rest/                  /v1 REST 表面（主协议）
+    gateway/               组装、OAuth 2.1、用户权限、TLS、health、可选 MCP 挂载
+    tui/                   运维终端（独立工具，不在镜像内）
+  docs/API.md              对外接口契约（REST 为主，MCP 差异单列）
+  docs/功能说明.md          这个服务能做什么
+  docs/TUI功能说明.md       运维终端的操作手册
+  docs/TUI-DESIGN.md        TUI 设计取舍
+  tests/                   进程内契约测试（不需要 Milvus / MinIO / Neo4j）
+  Dockerfile               两阶段构建，非 root，/data 卷
   pyproject.toml
 ```
+
+功能总览见 [`docs/功能说明.md`](docs/功能说明.md)。
 
 ## 架构定位
 
@@ -56,14 +62,22 @@ cp .env.example .env             # 填写 Milvus / MinIO / Neo4j 地址与凭据
 | `KB_NEO4J_WORKSPACE`（或 `NEO4J_WORKSPACE`） | 节点标签，**必须与查询端一致**；留空为 `base` |
 | `NEO4J_BATCH_SIZE` | 图批量写的事务大小（默认 1000） |
 | `RAG_STORE_GATEWAY_HOST` / `RAG_STORE_GATEWAY_PORT` | 监听地址与端口 |
-| `RAG_STORE_PUBLIC_URL` | 对外 URL（经反向代理时填它） |
-| `RAG_STORE_AUTH_MODE` | `dev`（静态 token）或 `oauth`（授权码 + PKCE） |
+| `RAG_STORE_PUBLIC_URL` | 对外 URL（经代理或自带 TLS 时都填它） |
+| `RAG_STORE_AUTH_MODE` | `dev`（静态 token）或 `oauth`（授权码 + PKCE）；其他值拒绝启动 |
 | `RAG_STORE_DEV_TOKEN` / `RAG_STORE_DEV_SCOPES` | dev 模式的 token 与作用域 |
-| `RAG_STORE_ADMIN_PASSWORD` | oauth 模式确认页密码 |
+| `RAG_STORE_ADMIN_PASSWORD` | oauth 自举与同意页回退密码 |
 | `RAG_STORE_REST_ENABLED` / `RAG_STORE_MCP_ENABLED` | 分别控制 `/v1` 与 `/mcp/*` |
 | `RAG_STORE_ALLOW_PUBLIC_BIND` | 允许绑定非回环地址（见下） |
+| `RAG_STORE_TLS` | `off` / `auto`（网关自带 CA）/ `manual`（自备证书） |
+| `RAG_STORE_TLS_HOSTS` | 证书额外 SAN 的主机名或 IP，逗号分隔 |
+| `RAG_STORE_TLS_DIRECTORY` | `auto` 模式的证书目录（默认 `data/pki`） |
 | `RAG_STORE_MAX_INLINE_KB` | 对象内联上限，超过则走预签名 |
-| `RAG_STORE_AUDIT_DATABASE` | 审计与 OAuth token 库路径（默认 `data/audit.sqlite3`） |
+| `RAG_STORE_RATE_LIMIT_ENABLED` | 启用按用户的配额限流 |
+| `RAG_STORE_AUDIT_DATABASE` | 审计库路径（默认 `data/audit.sqlite3`） |
+
+用户、授权、配额、脱敏词库与 OAuth 客户端存放在 `data/access.sqlite3` 与
+`data/oauth.sqlite3`，与审计库同目录。容器里都在 `/data` 卷上——**丢掉它们
+就丢掉了全部 token 与权限**。
 
 旧名 `MCP_*` 已不再读取；仍在使用它的部署会拿到上面的默认值，请一并改过来。
 
@@ -97,14 +111,18 @@ docker run --rm -p 127.0.0.1:8765:8765 -v rag-store-data:/data \
 ```
 GET    /v1/health
 GET    /v1/openapi.json
+GET    /v1/audit                          需 rag:admin
+
 GET    /v1/vector/collections
 POST   /v1/vector/collections
 GET    /v1/vector/collections/{collection}
+DELETE /v1/vector/collections/{collection}
 POST   /v1/vector/chunks/search
 POST   /v1/vector/collections/{collection}/chunks/backfill
 GET    /v1/vector/collections/{collection}/documents/{document_id}/chunks
 PUT    /v1/vector/collections/{collection}/documents/{document_id}/chunks
 DELETE /v1/vector/collections/{collection}/documents/{document_id}
+
 GET    /v1/objects
 DELETE /v1/objects?prefix=
 POST   /v1/objects/buckets
@@ -113,6 +131,7 @@ GET    /v1/objects/{key}
 HEAD   /v1/objects/{key}
 DELETE /v1/objects/{key}
 POST   /v1/objects/{key}/presign
+
 GET    /v1/graph/health
 GET    /v1/graph/nodes
 POST   /v1/graph/nodes
@@ -123,6 +142,20 @@ GET    /v1/graph/nodes/{entity_id}/subgraph
 GET    /v1/graph/edges
 POST   /v1/graph/edges
 GET    /v1/graph/search
+
+GET    /v1/users                          需 rag:admin
+POST   /v1/users                          需 rag:admin
+DELETE /v1/users/{subject}                需 rag:admin
+GET    /v1/users/{subject}/grants         需 rag:admin
+PUT    /v1/users/{subject}/grants         需 rag:admin
+DELETE /v1/users/{subject}/grants/{resource}
+GET    /v1/users/{subject}/quota          需 rag:admin
+PUT    /v1/users/{subject}/quota          需 rag:admin
+DELETE /v1/users/{subject}/quota          需 rag:admin
+
+GET    /v1/oauth/clients                  需 rag:admin，仅 oauth
+PUT    /v1/oauth/clients                  需 rag:admin，仅 oauth
+DELETE /v1/oauth/clients/{client_id}      需 rag:admin，仅 oauth
 ```
 
 完整接口说明见 [`docs/API.md`](docs/API.md)。
@@ -132,7 +165,31 @@ GET    /v1/graph/search
 网关承载 bearer token 和未加密的确认表单，所以默认只允许绑定回环地址。
 容器需要绑 `0.0.0.0`，因此镜像默认设置 `RAG_STORE_ALLOW_PUBLIC_BIND=true`；
 该开关还要求 `RAG_STORE_AUTH_MODE=oauth` 且 `RAG_STORE_ADMIN_PASSWORD` 非空，
-否则拒绝启动。TLS 必须由反向代理终结，`RAG_STORE_PUBLIC_URL` 设为代理地址。
+否则拒绝启动。
+
+TLS 有两种受支持的方式：
+
+```bash
+# A. 网关自带私有 CA（单机内网）
+RAG_STORE_TLS=auto
+RAG_STORE_TLS_HOSTS=192.168.137.96
+RAG_STORE_PUBLIC_URL=https://192.168.137.96:8765
+
+.venv/bin/rag-store-pki ca-out --copy-to /tmp/rag-store-ca.crt   # 分发给客户端
+.venv/bin/rag-store-pki status                                   # 查 SAN 与到期日
+```
+
+```bash
+# B. 反向代理终结
+RAG_STORE_TLS=off
+RAG_STORE_PUBLIC_URL=https://store.example.com
+```
+
+> `auto` 的证书含 IP SAN，不是 DNS 名。`data/pki/ca.key` 能签发任意名字的
+> 证书，须保持 0600、不进镜像、不进 git。证书不自动续期，到期前 30 天告警。
+
+oauth 模式下 `RAG_STORE_PUBLIC_URL` 必须是 `https://`（回环地址可用
+`http://` 便于本地测试），否则 issuer 元数据校验失败。
 
 ## 被 RAG 应用使用
 
@@ -160,7 +217,7 @@ uv pip install -e '.[tui]' --python .venv/bin/python
 .venv/bin/rag-store-tui --url http://127.0.0.1:8765     # 或 RAG_STORE_TUI_URL
 ```
 
-认证与 REST 相同（`RAG_STORE_TUI_TOKEN` 或登录屏输入）。五个页面：
+认证与 REST 相同（`RAG_STORE_TUI_TOKEN` 或登录屏输入）。六个页面：
 
 | 页 | 读 | 写 |
 | --- | --- | --- |
@@ -169,12 +226,31 @@ uv pip install -e '.[tui]' --python .venv/bin/python
 | 对象 | 列举、预览、下载 | 上传、删除 |
 | 图谱 | 搜索、节点、邻居、子图 | —（图谱归 LightRAG 引擎） |
 | 审计 | `GET /v1/audit` | —（需 `rag:admin`） |
+| 用户 | 用户、授权、配额、OAuth 客户端 | 建/改/删用户、授权、配额、客户端（需 `rag:admin`） |
 
 超过 `RAG_STORE_MAX_INLINE_KB` 的对象，预览会提示改用预签名直连，下载与上传
 的字节**不经过网关**。删除类操作要求键入对象名确认。`r` 刷新当前页。
 
 标签页按需加载：登录后只拉当前页，其余在首次切到时加载，避免一次打出十几个
-后端请求。设计见 `docs/TUI-DESIGN.md`。
+后端请求。操作手册见 [`docs/TUI功能说明.md`](docs/TUI功能说明.md)，
+设计取舍见 `docs/TUI-DESIGN.md`。
+
+## 命令行工具
+
+| 命令 | 用途 |
+| --- | --- |
+| `rag-store` | 启动网关 |
+| `rag-store-tui` | 运维终端（需 `.[tui]`） |
+| `rag-store-seed-client` | 本地登记 OAuth 客户端 |
+| `rag-store-pki` | 管理自带 TLS 的私有 CA |
+
+首次部署到 `oauth` 模式时，客户端登记与取 token 互为前提。用本地命令打破：
+
+```bash
+.venv/bin/rag-store-seed-client --client-id workbench \
+  --redirect-uri http://127.0.0.1:8765/callback \
+  --scope rag:read --scope rag:write
+```
 
 ## 测试
 

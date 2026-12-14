@@ -649,6 +649,35 @@ POST /v1/graph/edges
   留空即 LightRAG 的默认 `base`。**必须与查询端一致**，否则网关读写的是一张
   应用永远看不到的图。
 
+### 5.8 审计（`rag:admin`）
+
+```
+GET /v1/audit?limit=100&status=&tool=&server=&since=   # rag:admin
+```
+
+```json
+{
+  "count": 2,
+  "entries": [
+    { "id": 411, "created_at": "2026-12-11T07:13:09+00:00", "request_id": "",
+      "server": "graph", "tool": "graph_nodes_list", "client_id": "dev",
+      "subject": "dev", "scope": "rag:read rag:write rag:admin",
+      "target": "", "status": "ok", "latency_ms": 53,
+      "bytes_in": 0, "bytes_out": 0, "error": "" }
+  ]
+}
+```
+
+- **需要 `rag:admin`**，不是 `rag:read`：审计记录每个调用方的身份，比读取数据更敏感。
+- 每条 REST 请求与每次 MCP `tools/call` 都会落一行。
+- `status` 取值：`ok` / `denied` / `error` / `crash`。
+- 过滤参数全部可选；`since` 用 ISO-8601 时间戳，`limit` 上限 1000。
+- **不回传 `detail`**：它可能含调用方数据；审计记录的是"发生了什么"，不是重放请求体。
+- **不记录内容**：从没有对象字节、chunk 文本或图谱描述进入这张表。
+- 该表位于 `RAG_STORE_AUDIT_DATABASE`（容器里是 `/data/audit.sqlite3`）。
+
+---
+
 ### 5.9 用户与授权（`rag:admin`）
 
 控制"哪个外部应用能访问哪个资源"。三层，互相独立：
@@ -752,34 +781,38 @@ PUT /v1/users/workbench/quota
 
 ---
 
-### 5.8 审计（`rag:admin`）
+### 5.10 OAuth 客户端预置（`rag:admin`，仅 oauth）
 
-```
-GET /v1/audit?limit=100&status=&tool=&server=&since=   # rag:admin
-```
+动态注册保持关闭（开放注册等于让任何进程都能申请凭据）。管理员显式登记客户端：
 
-```json
-{
-  "count": 2,
-  "entries": [
-    { "id": 411, "created_at": "2026-12-11T07:13:09+00:00", "request_id": "",
-      "server": "graph", "tool": "graph_nodes_list", "client_id": "dev",
-      "subject": "dev", "scope": "rag:read rag:write rag:admin",
-      "target": "", "status": "ok", "latency_ms": 53,
-      "bytes_in": 0, "bytes_out": 0, "error": "" }
-  ]
-}
+```bash
+# 登记：redirect_uris 必须预注册，scopes 即该客户端的权限上限
+curl -X PUT $BASE/v1/oauth/clients -H "Authorization: Bearer $ADMIN" \
+  -d '{"client_id":"workbench","client_name":"RAG 工作台",
+       "redirect_uris":["http://127.0.0.1:8765/callback"],
+       "scopes":["rag:read","rag:write"]}'
+
+curl $BASE/v1/oauth/clients -H "Authorization: Bearer $ADMIN"
+curl -X DELETE $BASE/v1/oauth/clients/workbench -H "Authorization: Bearer $ADMIN"
 ```
 
-- **需要 `rag:admin`**，不是 `rag:read`：审计记录每个调用方的身份，比读取数据更敏感。
-- 每条 REST 请求与每次 MCP `tools/call` 都会落一行。
-- `status` 取值：`ok` / `denied` / `error` / `crash`。
-- 过滤参数全部可选；`since` 用 ISO-8601 时间戳，`limit` 上限 1000。
-- **不回传 `detail`**：它可能含调用方数据；审计记录的是"发生了什么"，不是重放请求体。
-- **不记录内容**：从没有对象字节、chunk 文本或图谱描述进入这张表。
-- 该表位于 `RAG_STORE_AUDIT_DATABASE`（容器里是 `/data/audit.sqlite3`）。
+路由：`GET /v1/oauth/clients`、`PUT /v1/oauth/clients`、`DELETE /v1/oauth/clients/{client_id}`。
 
----
+**首次部署用本地命令**：登记客户端需要 `rag:admin`，而拿 token 又需要先有客户端。在跑网关的机器上直接写库，不在 HTTP 上开口子：
+
+```bash
+rag-store-seed-client --client-id workbench \
+  --redirect-uri http://127.0.0.1:8765/callback \
+  --scope rag:read --scope rag:write
+```
+
+同样的 scope 校验，且会设 `token_endpoint_auth_method=none`（公开客户端 + PKCE）。
+
+不在 `rag:read`/`rag:write`/`rag:admin` 内的 scope 返回 422。
+
+`auth_mode=dev` 时这些路由返回 **409**：客户端只对 OAuth 模式有意义。
+
+**scope 是上限，不是授予**。客户端拿到 `rag:write` 只意味着它*可以请求*写权限；用户仍须在同意页登录，且其角色与资源授权另行检查。
 
 ## 6. MCP 接口（兼容适配层）
 
@@ -936,31 +969,13 @@ test_api_document_lists_every_route` 保证新增路由必须同步写进本文�
 | `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` / `NEO4J_DATABASE` | — | Neo4j |
 | `NEO4J_WORKSPACE` / `KB_NEO4J_WORKSPACE` | `base` | 节点标签，必须与查询端一致 |
 | `NEO4J_BATCH_SIZE` | `1000` | 图批量写的事务大小 |
+| `RAG_STORE_TLS` | `off` | `off` / `auto`（自带 CA）/ `manual`（自备证书） |
+| `RAG_STORE_TLS_HOSTS` | — | 证书额外 SAN，逗号分隔（IP 或域名） |
+| `RAG_STORE_TLS_DIRECTORY` | `data/pki` | `auto` 模式的证书目录 |
+| `RAG_STORE_TLS_CERT` / `RAG_STORE_TLS_KEY` | — | `manual` 模式必填 |
+| `RAG_STORE_RATE_LIMIT_ENABLED` | `false` | 启用按用户的配额限流 |
 
 旧名 `MCP_*` 已不再读取；仍在使用它的部署会拿到上述默认值。
-
-### OAuth 客户端预置
-
-动态注册保持关闭（开放注册等于让任何进程都能申请凭据）。管理员显式登记客户端：
-
-```bash
-# 登记：redirect_uris 必须预注册，scopes 即该客户端的权限上限
-curl -X PUT $BASE/v1/oauth/clients -H "Authorization: Bearer $ADMIN" \
-  -d '{"client_id":"workbench","client_name":"RAG 工作台",
-       "redirect_uris":["http://127.0.0.1:8765/callback"],
-       "scopes":["rag:read","rag:write"]}'
-
-curl $BASE/v1/oauth/clients -H "Authorization: Bearer $ADMIN"
-curl -X DELETE $BASE/v1/oauth/clients/workbench -H "Authorization: Bearer $ADMIN"
-```
-
-路由：`GET /v1/oauth/clients`、`PUT /v1/oauth/clients`、`DELETE /v1/oauth/clients/{client_id}`。
-
-不在 `rag:read`/`rag:write`/`rag:admin` 内的 scope 返回 422。
-
-`auth_mode=dev` 时这些路由返回 **409**：客户端只对 OAuth 模式有意义。
-
-**scope 是上限，不是授予**。客户端拿到 `rag:write` 只意味着它*可以请求*写权限；用户仍须在同意页登录，且其角色与资源授权另行检查。
 
 ## 8. 权限模型的实现说明
 
