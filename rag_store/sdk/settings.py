@@ -23,6 +23,12 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
+#: The auth modes the gateway implements. `dev` accepts one static token;
+#: `oauth` runs the authorization-code flow. Anything else is a configuration
+#: error, not a third mode.
+AUTH_MODES = ("dev", "oauth")
+TLS_MODES = ("off", "auto", "manual")
+
 
 def _env(name: str, default: str = "") -> str:
     """Read `name`, treating an empty or whitespace value as unset.
@@ -92,6 +98,7 @@ class Settings:
     dev_token: str = _env("RAG_STORE_DEV_TOKEN", "dev-token")
     dev_scopes: str = _env("RAG_STORE_DEV_SCOPES", "rag:read,rag:write,rag:admin")
     admin_password: str = _env("RAG_STORE_ADMIN_PASSWORD")
+    # ---------------------------------------------------------------- tls
     access_token_ttl: int = _int("RAG_STORE_TOKEN_TTL", 3600)
     refresh_token_ttl: int = _int("RAG_STORE_REFRESH_TTL", 30 * 24 * 3600)
     max_body_bytes: int = _int("RAG_STORE_MAX_BODY_MB", 8) * 1024 * 1024
@@ -111,10 +118,25 @@ class Settings:
     # container deployments must put TLS in front. See `gateway.main` for the
     # enforcement, which also requires oauth + an admin password.
     allow_public_bind: bool = _bool("RAG_STORE_ALLOW_PUBLIC_BIND", False)
+    # "off"  — plaintext; a reverse proxy terminates TLS, as before.
+    # "auto" — the gateway runs its own private CA and terminates TLS itself.
+    # "manual" — the operator supplies cert/key files (e.g. an internal CA's).
+    tls_mode: str = _env("RAG_STORE_TLS", "off")
+    tls_cert: str = _env("RAG_STORE_TLS_CERT")
+    tls_key: str = _env("RAG_STORE_TLS_KEY")
+    # Comma-separated extra hostnames/IPs for the certificate's SAN. The host's
+    # own addresses are added automatically; this covers a name clients use
+    # that the machine does not know about.
+    tls_hosts: str = _env("RAG_STORE_TLS_HOSTS")
     # ----------------------------------------------------------------- data
     audit_database: Path = field(
         default_factory=lambda: _project_path("RAG_STORE_AUDIT_DATABASE",
                                               "data/audit.sqlite3"))
+    # The private CA's root key lives beside the audit trail: same volume, same
+    # backup rule, same "losing it loses every token" property.
+    tls_directory: Path = field(
+        default_factory=lambda: _project_path("RAG_STORE_TLS_DIRECTORY",
+                                              "data/pki"))
     # ------------------------------------------------------------- storage
     milvus_uri: str = os.getenv("MILVUS_URI", "")
     milvus_token: str = os.getenv("MILVUS_TOKEN", "")
@@ -148,8 +170,36 @@ class Settings:
         return f"{self.base_url}/v1"
 
     @property
+    def tls_host_list(self) -> list[str]:
+        return [h.strip() for h in self.tls_hosts.split(",") if h.strip()]
+
+    @property
     def graph_workspace(self) -> str:
         return (self.neo4j_workspace or "").strip() or "base"
+
+    def __post_init__(self) -> None:
+        """Reject a mode nobody implements instead of silently running `dev`.
+
+        Every auth decision compares `auth_mode == "oauth"`, so a typo
+        (`oatuh`) fell through to the `dev` branch: the gateway would accept a
+        static shared token while the operator believed OAuth was on. A wrong
+        auth mode is not something to recover from at runtime — nothing about
+        the deployment is valid until it is fixed.
+        """
+        mode = self.auth_mode.strip().lower()
+        if mode not in AUTH_MODES:
+            raise ValueError(
+                f"RAG_STORE_AUTH_MODE={self.auth_mode!r} is not a known mode; "
+                f"expected one of: {', '.join(AUTH_MODES)}")
+
+        tls = self.tls_mode.strip().lower()
+        if tls not in TLS_MODES:
+            raise ValueError(
+                f"RAG_STORE_TLS={self.tls_mode!r} is not a known mode; "
+                f"expected one of: {', '.join(TLS_MODES)}")
+        if tls == "manual" and not (self.tls_cert and self.tls_key):
+            raise ValueError(
+                "RAG_STORE_TLS=manual requires RAG_STORE_TLS_CERT and RAG_STORE_TLS_KEY")
 
 
 def load_settings() -> Settings:

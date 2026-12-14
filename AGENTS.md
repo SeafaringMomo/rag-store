@@ -59,9 +59,16 @@ check, so `/v1` is never more open than the MCP mounts.
 
 **A non-loopback bind is opt-in and gated.** Loopback is always allowed. A public
 bind needs `RAG_STORE_ALLOW_PUBLIC_BIND=true` *and* `auth_mode=oauth` *and* a
-non-empty admin password; otherwise `build_app` raises `RuntimeError`. This is
-the container path (`0.0.0.0`) and it assumes a TLS-terminating reverse proxy.
-Do not weaken it to "make it work on the LAN".
+non-empty admin password; otherwise `build_app` raises `RuntimeError`. Do not
+weaken it to "make it work on the LAN".
+
+TLS is a separate choice with two supported answers: a TLS-terminating reverse
+proxy (`RAG_STORE_TLS=off`), or the gateway's own private CA
+(`RAG_STORE_TLS=auto`, certs under `data/pki/`). The gated-bind rule is the same
+for both. `auto` exists because `mcp`'s issuer validation rejects plaintext HTTP
+off loopback, so an OAuth deployment anywhere but localhost needs the gateway to
+terminate TLS itself. `data/pki/ca.key` can sign any name — keep it 0600, out of
+images and out of git.
 
 **OAuth codes and pending requests are peek-then-consume.** `peek_pending` and
 `peek_code` must not consume: the consent page re-renders on reload and PKCE is

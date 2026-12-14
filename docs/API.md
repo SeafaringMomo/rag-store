@@ -170,7 +170,47 @@ POST /token
 - 默认只允许绑定回环地址。
 - 容器需要绑 `0.0.0.0`，必须同时满足：`RAG_STORE_ALLOW_PUBLIC_BIND=true`、
   `RAG_STORE_AUTH_MODE=oauth`、`RAG_STORE_ADMIN_PASSWORD` 非空，否则拒绝启动。
-- TLS 由前置反向代理终结，`RAG_STORE_PUBLIC_URL` 填代理地址。
+TLS 有两种受支持的方式，选其一：
+
+**A. 网关自带（`RAG_STORE_TLS=auto`）** —— 适合单机内网部署：
+
+```bash
+RAG_STORE_GATEWAY_HOST=0.0.0.0
+RAG_STORE_ALLOW_PUBLIC_BIND=true
+RAG_STORE_AUTH_MODE=oauth
+RAG_STORE_TLS=auto
+RAG_STORE_TLS_HOSTS=192.168.137.96        # 证书 SAN；不填则只用主机名与回环
+RAG_STORE_PUBLIC_URL=https://192.168.137.96:8765
+```
+
+首次启动在 `data/pki/` 生成根证书与服务端证书。把 `ca.crt` 装到每个客户端：
+
+```bash
+rag-store-pki ca-out --copy-to /tmp/rag-store-ca.crt
+rag-store-pki status      # 查看 SAN 与到期日
+rag-store-pki renew       # 到期前 30 天会告警，用这个续
+```
+
+客户端信任后 `https://192.168.137.96:8765` 直接可用。curl 测试：
+
+```bash
+curl --cacert data/pki/ca.crt https://192.168.137.96:8765/healthz
+```
+
+**B. 前置反向代理** —— 适合多实例或已有 nginx/caddy 的场景：网关绑回环，
+`RAG_STORE_PUBLIC_URL` 填代理地址，`RAG_STORE_TLS=off`。
+
+> `RAG_STORE_TLS=auto` 的证书含有 IP SAN（`IP Address:192.168.137.96`），
+> 不是 DNS 名——这是自签证书最常见的失败点。
+>
+> **根私钥 `ca.key` 等同最高凭据**：它能签发任意名字的证书。保持 0600、
+> 不进镜像、不进 git。丢了它就必须让所有客户端重新信任；泄露它则等于
+> 你能伪造任意站点。
+>
+> 证书**不会**自动续期。到期当天所有客户端同时报 "connection is not
+> private"，看起来像网络故障。`rag-store-pki status` 检查，`renew` 续期。
+>
+> 这不等于客户端认证：任何拿到 `ca.crt` 的人仍可连接，仍需通过同意页。
 
 ---
 

@@ -52,7 +52,11 @@ class LoginScreen(Screen):
                 yield Label("网关地址", classes="login-label")
                 yield Input(placeholder="http://127.0.0.1:8765", id="url")
                 yield Label("访问 token", classes="login-label")
-                yield Input(placeholder="RAG_STORE_DEV_TOKEN", password=True, id="token")
+                # The placeholder cannot know the gateway's mode before
+                # connecting, so it names both cases: in oauth mode the dev
+                # token is rejected, and this field is easy to fill wrongly.
+                yield Input(placeholder="dev 模式的 RAG_STORE_DEV_TOKEN，或 OAuth 访问 token",
+                            password=True, id="token")
                 yield Static("", id="login-status")
                 yield Button("连接", id="connect", variant="primary")
         yield Footer()

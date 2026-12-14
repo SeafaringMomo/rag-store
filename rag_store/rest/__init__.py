@@ -1102,7 +1102,12 @@ def routes(settings: Settings | None = None) -> list[Route]:
             client = OAuthClientInformationFull(
                 client_id=body.client_id, client_name=body.client_name or None,
                 redirect_uris=[AnyUrl(u) for u in body.redirect_uris],
-                scope=" ".join(body.scopes))
+                scope=" ".join(body.scopes),
+                # A public client: no secret, PKCE binds the code to the caller.
+                # Unset here, the token endpoint answers "Unsupported auth
+                # method: None" — which reads as an auth failure, not a
+                # misconfigured registration.
+                token_endpoint_auth_method="none")
             _oauth_store(c).put_client(client)
             return _json(_client_out(client), status=201)
 

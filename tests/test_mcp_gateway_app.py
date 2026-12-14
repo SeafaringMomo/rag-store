@@ -273,3 +273,20 @@ def test_module_entry_starts_the_server(monkeypatch) -> None:
         runpy.run_module("rag_store.gateway.main", run_name="__main__")
 
     assert started["started"] is True
+
+
+def test_an_unknown_auth_mode_refuses_to_start(tmp_path) -> None:
+    """Every check is `auth_mode == "oauth"`, so a typo used to fall through to
+    `dev`: the gateway accepted a static shared token while the operator
+    believed OAuth was on. That is a silent downgrade, not a default."""
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="not a known mode"):
+        settings_for(tmp_path, auth_mode="oatuh")
+
+
+def test_both_known_auth_modes_still_construct(tmp_path) -> None:
+    assert settings_for(tmp_path).auth_mode == "dev"
+    assert settings_for(tmp_path, auth_mode="oauth").auth_mode == "oauth"
+    # Case and padding are normalised by the gateway, not rejected here.
+    assert settings_for(tmp_path, auth_mode=" OAUTH ").auth_mode == " OAUTH "

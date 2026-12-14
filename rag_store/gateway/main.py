@@ -68,8 +68,9 @@ def _require_safe_bind(settings: Settings) -> None:
         raise RuntimeError(
             f"RAG_STORE_GATEWAY_HOST={settings.gateway_host!r} is not a loopback "
             "address. The gateway serves bearer tokens and an unencrypted consent "
-            "form. Set RAG_STORE_ALLOW_PUBLIC_BIND=true to bind it anyway (a "
-            "container behind a TLS-terminating proxy), or keep it on 127.0.0.1.")
+            "form. Set RAG_STORE_ALLOW_PUBLIC_BIND=true to bind it anyway, with "
+            "either RAG_STORE_TLS=auto (the gateway runs its own CA) or a "
+            "TLS-terminating proxy in front; or keep it on 127.0.0.1.")
     if settings.auth_mode.lower() != "oauth":
         raise RuntimeError(
             "RAG_STORE_ALLOW_PUBLIC_BIND=true requires RAG_STORE_AUTH_MODE=oauth: "
@@ -342,13 +343,45 @@ def _dev_no_consent(settings: Settings):
                          "auth_mode": settings.auth_mode}, status_code=404)
 
 
+def _ssl_files(settings: Settings) -> tuple[str, str] | None:
+    """Certificate and key for `uvicorn`, or None to serve plaintext.
+
+    `auto` runs a private CA under the data volume; `manual` expects files the
+    operator already has. Both end in the same `uvicorn.run(ssl_certfile=...)`,
+    because the gateway does not care where trust came from.
+    """
+    mode = settings.tls_mode.strip().lower()
+    if mode == "off":
+        return None
+    if mode == "manual":
+        return settings.tls_cert, settings.tls_key
+
+    from rag_store.gateway import pki
+
+    paths = pki.paths_for(settings.tls_directory)
+    cert, key = pki.ensure(paths, settings.tls_host_list)
+    # A certificate that expires without a word locks every client out at once,
+    # and the failure surfaces as "your connection is not private" — which
+    # reads as a network fault, not an expired cert.
+    if pki.needs_renewal(paths):
+        logger.warning("TLS certificate expires in %d days; run "
+                       "`rag-store-pki renew`", pki.days_left(paths))
+    logger.info("TLS mode=auto cert=%s ca=%s", cert, paths.ca_cert)
+    return str(cert), str(key)
+
+
 def main() -> None:
     """`rag-store` entry point."""
     import uvicorn
 
     settings = load_settings()
     app = build_app(settings)
-    uvicorn.run(app, host=settings.gateway_host, port=settings.gateway_port)
+    ssl = _ssl_files(settings)
+    if ssl is None:
+        uvicorn.run(app, host=settings.gateway_host, port=settings.gateway_port)
+    else:
+        uvicorn.run(app, host=settings.gateway_host, port=settings.gateway_port,
+                    ssl_certfile=ssl[0], ssl_keyfile=ssl[1])
 
 
 if __name__ == "__main__":

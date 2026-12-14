@@ -52,6 +52,12 @@ rag-store = "rag_store.gateway.main:main"
 # The TUI is a *client* of the gateway: it needs the `[tui]` extra and a
 # `--url`/`RAG_STORE_TUI_URL`; it never imports the backends.
 rag-store-tui = "rag_store.tui.app:main"
+# OAuth has no token until a client exists and no client can be registered
+# without a token. This CLI breaks that loop locally; see the module docstring.
+rag-store-seed-client = "rag_store.gateway.seed_client:main"
+# Create / renew the gateway's own CA when RAG_STORE_TLS=auto, and print the
+# root certificate clients must install.
+rag-store-pki = "rag_store.gateway.pki_cli:main"
 
 # Standard src-less layout: `rag_store/` beside this file is the package, so the
 # repository can be run and tested from its root.
