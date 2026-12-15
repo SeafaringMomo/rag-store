@@ -56,8 +56,14 @@ Authorization: Bearer <access_token>
 
 | 模式 | 适用 | 如何拿 token |
 | --- | --- | --- |
-| `dev` | 内网联调、测试 | 直接用部署方给的 `RAG_STORE_DEV_TOKEN`，拥有全部 scope |
+| `dev` | 内网联调、测试、**自举建号** | 直接用部署方给的 `RAG_STORE_DEV_TOKEN`，拥有全部 scope **且是部署 owner**（对所有库/桶免授权） |
 | `oauth` | 生产 | OAuth 2.1 授权码 + PKCE，见第 3 节 |
+
+`dev` 模式下 `RAG_STORE_DEV_TOKEN` 的 subject 是 `dev`，网关把**整个 dev 模式
+的调用者视为 owner**：`rag:read/write/admin` 全部可用，资源级授权（数据库/
+桶）也全部放行，即使 `access.sqlite3` 里已有用户和授权表。这是刻意的——
+`dev` 模式的存在意义就是"一个 token 打通"，也是创建第一个管理员/普通账号的
+路径（见 §8 自举）。`oauth` 模式不经过这条分支，那里仍严格按角色与授权检查。
 
 ### 2.3 scope
 
@@ -183,7 +189,9 @@ RAG_STORE_TLS_HOSTS=10.63.59.6           # 证书 SAN；不填则只用主机名
 RAG_STORE_PUBLIC_URL=https://10.63.59.6:8765
 ```
 
-首次启动在 `data/pki/` 生成根证书与服务端证书。把 `ca.crt` 装到每个客户端：
+首次启动在 `data/pki/` 生成根证书与服务端证书。分发给客户端的是 **`ca.crt`
+（根证书），不是 `server.crt`**——`server.crt` 只由网关自己出示；Python 的
+`ssl`/`httpx` 拿它当信任锚会报 `unable to get local issuer certificate`。
 
 ```bash
 rag-store-pki ca-out --copy-to /tmp/rag-store-ca.crt
@@ -1039,7 +1047,24 @@ test_api_document_lists_every_route` 保证新增路由必须同步写进本文�
 
 **自举顺序**：
 
-1. 以 dev token（带 `rag:admin`）调 `POST /v1/users` 创建第一个管理员
+1. 临时把网关切到 `dev` 模式（`RAG_STORE_AUTH_MODE=dev`，绑回环），用
+   `RAG_STORE_DEV_TOKEN` 调 `POST /v1/users` 建第一个管理员，再切回 `oauth`。
+   `dev` 模式下这个 token 是部署 owner：`/v1/users` 可写，向量/对象/图谱
+   全部可读，不需要任何 grant。
+   - `RAG_STORE_DEV_TOKEN` 本身**不要求**临时关掉 `0.0.0.0` 之外的其他配置，
+     但 **`dev` + 非回环绑定会被安全门拒绝启动**，所以这一步必须把
+     `RAG_STORE_GATEWAY_HOST` 设成 `127.0.0.1`（建完号再改回 `0.0.0.0`）。
+   - `store_token.py` 与 TUI 的 `/authorize`、`/token` 在 `dev` 模式不注册，
+     建号完成后必须先切回 `oauth` 才能取 token。
 2. 之后 OAuth 同意页用该账号登录，token 带上正确的 `subject` 与角色
 3. 管理员在 TUI 用户页管理其余账号
+
+> `dev` 模式也可以直接建普通账号并加授权（`POST /v1/users` 设
+> `role: "member"`，`PUT /v1/users/{subject}/grants` 加库/桶），这样切回
+> `oauth` 后工作台账号已经就绪，不必先有管理员 token 才能配权限。
+
+> 只有账号角色还不够：token 的 `scope` 上限由 OAuth 客户端登记时决定。
+> `workbench` 只登记了 `rag:read`/`rag:write`，所以即便用管理员账号登录，
+> 拿到的 token 也进不了 `/v1/users` 与 `/v1/audit`。需要时补登记该 scope
+> （`rag-store-seed-client` 全量覆盖参数）或换一个客户端。
 

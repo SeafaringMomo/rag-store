@@ -2,7 +2,7 @@
 
 Read-only browsing plus the two writes an operator actually needs (create and
 drop). Deliberately no semantic search: it needs a query vector, and the TUI has
-no embedding model — `docs/TUI-DESIGN.md` §7.4.
+no embedding model.
 """
 from __future__ import annotations
 

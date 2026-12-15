@@ -1,7 +1,8 @@
 """The rag-store TUI entry point.
 
 The app owns the client and the last-known health; screens read both. It never
-touches a backend directly — see `docs/TUI-DESIGN.md` §2 for why that matters.
+touches a backend directly: doing so would bypass the gateway's auth, scope
+check and audit trail.
 """
 from __future__ import annotations
 

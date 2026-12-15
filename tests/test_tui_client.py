@@ -1,4 +1,4 @@
-"""The TUI's HTTP layer: the error contract from docs/TUI-DESIGN.md §6.
+"""The TUI's HTTP layer: the error contract a screen relies on.
 
 These pin the mapping a screen relies on — `GatewayError.kind` — so a change to
 the gateway's error body surfaces here rather than as a wrong banner later.

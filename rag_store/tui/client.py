@@ -1,7 +1,7 @@
 """The TUI's only HTTP egress.
 
 Every screen calls this and nothing else: keeping `httpx` in one module is what
-makes the error contract in `docs/TUI-DESIGN.md` §6 enforceable, and what lets
+makes the error contract enforceable, and what lets
 the tests drive the whole UI through `httpx.MockTransport` without a gateway.
 
 The TUI speaks `/v1` like any other client. It never imports
@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 import httpx
 
-# Per-operation timeouts, from `docs/TUI-DESIGN.md` §9. A cold Milvus can take
+# Per-operation timeouts. A cold Milvus can take
 # tens of seconds to answer, so the health probe gets its own short budget while
 # uploads get a long one.
 TIMEOUT_PROBE = 5.0

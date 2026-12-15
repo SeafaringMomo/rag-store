@@ -1,7 +1,7 @@
 # TUI 功能说明
 
 运维终端 `rag-store-tui` 的操作手册。它是网关的**客户端**，只走 `/v1`，
-不直连任何后端，也不在容器镜像里。设计取舍见 [`TUI-DESIGN.md`](TUI-DESIGN.md)。
+不直连任何后端，也不在容器镜像里。
 
 ## 一、启动与登录
 
@@ -25,8 +25,20 @@ uv pip install -e '.[tui]' --python .venv/bin/python
 网关自报的 `auth_mode` 显示在状态栏。TUI 不做浏览器跳转，所以 OAuth 模式
 下需要你先在别处取得 token 再粘进来。
 
-**在另一台机器上运行**（信任私有 CA、取 token、设置 `SSL_CERT_FILE`）的
-完整步骤见 [`远程访问.md`](远程访问.md)。
+网关用的是自带 CA 的 TLS 时，启动 TUI 前要让它信任那张证书（`httpx` 不读
+系统信任库）：
+
+```bash
+export SSL_CERT_FILE=$PWD/data/pki/ca.crt     # 网关机
+.venv/bin/rag-store-tui --url https://127.0.0.1:8765
+```
+
+`--url` 只能是证书 SAN 里的地址（`127.0.0.1`、`10.63.59.6`），**不能是
+`0.0.0.0`**——那是监听地址，握手会失败，TUI 只报"地址不可达"。
+
+**通过 SSH 远程登录并运行**（两种方式、token 从哪来）见
+[`TUI远程登录.md`](TUI远程登录.md)；rag-workbench 接入网关见
+[`远程访问.md`](远程访问.md)。
 
 ## 二、六个页面
 

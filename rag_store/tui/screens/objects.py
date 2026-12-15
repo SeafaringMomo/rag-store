@@ -1,8 +1,7 @@
 """The object page: buckets, keys, preview, download and upload.
 
 Large objects never travel through the gateway — a 413 tells us the presign
-route, and the bytes go straight between MinIO and this machine
-(`docs/TUI-DESIGN.md` §6, §7.5).
+route, and the bytes go straight between MinIO and this machine.
 """
 from __future__ import annotations
 

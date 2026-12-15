@@ -20,8 +20,8 @@ rag_store/                 该仓库根目录
   docs/API.md              对外接口契约（REST 为主，MCP 差异单列）
   docs/功能说明.md          这个服务能做什么
   docs/TUI功能说明.md       运维终端的操作手册
-  docs/TUI-DESIGN.md        TUI 设计取舍
-  docs/远程访问.md          从其他服务器调 API / 跑 TUI 的步骤
+  docs/远程访问.md          rag-workbench 接入 Milvus / MinIO / Neo4j
+  docs/TUI远程登录.md       通过 SSH 远程登录并运行 TUI
   tests/                   进程内契约测试（不需要 Milvus / MinIO / Neo4j）
   Dockerfile               两阶段构建，非 root，/data 卷
   pyproject.toml
@@ -65,7 +65,7 @@ cp .env.example .env             # 填写 Milvus / MinIO / Neo4j 地址与凭据
 | `RAG_STORE_GATEWAY_HOST` / `RAG_STORE_GATEWAY_PORT` | 监听地址与端口 |
 | `RAG_STORE_PUBLIC_URL` | 对外 URL（经代理或自带 TLS 时都填它） |
 | `RAG_STORE_AUTH_MODE` | `dev`（静态 token）或 `oauth`（授权码 + PKCE）；其他值拒绝启动 |
-| `RAG_STORE_DEV_TOKEN` / `RAG_STORE_DEV_SCOPES` | dev 模式的 token 与作用域 |
+| `RAG_STORE_DEV_TOKEN` / `RAG_STORE_DEV_SCOPES` | dev 模式的 token 与作用域；`dev` 下该 token 是部署 owner（全部 scope + 所有库/桶免授权），也是自举建号的入口 |
 | `RAG_STORE_ADMIN_PASSWORD` | oauth 自举与同意页回退密码 |
 | `RAG_STORE_REST_ENABLED` / `RAG_STORE_MCP_ENABLED` | 分别控制 `/v1` 与 `/mcp/*` |
 | `RAG_STORE_ALLOW_PUBLIC_BIND` | 允许绑定非回环地址（见下） |
@@ -233,8 +233,34 @@ uv pip install -e '.[tui]' --python .venv/bin/python
 的字节**不经过网关**。删除类操作要求键入对象名确认。`r` 刷新当前页。
 
 标签页按需加载：登录后只拉当前页，其余在首次切到时加载，避免一次打出十几个
-后端请求。操作手册见 [`docs/TUI功能说明.md`](docs/TUI功能说明.md)，
-设计取舍见 `docs/TUI-DESIGN.md`。
+后端请求。操作手册见 [`docs/TUI功能说明.md`](docs/TUI功能说明.md)。
+
+### 在部署网关的服务器上启动 TUI
+
+网关自带私有 CA（`RAG_STORE_TLS=auto`）时，TUI 必须先信任那张根证书——
+`httpx` 不读系统信任库，只认 `SSL_CERT_FILE`。完整步骤：
+
+```bash
+cd ~/code/RAG/rag-store
+
+# 1. 信任网关的根证书（每次新 shell 都要做）
+export SSL_CERT_FILE=$PWD/data/pki/ca.crt
+
+# 2. 换一个 access token（oauth 模式；脚本同目录要有 rag-store-ca.crt）
+cd ~/code/RAG/tui_oauth
+python3 store_token.py --username admin          # 提示时输入密码
+cd ~/code/RAG/rag-store
+export RAG_STORE_TUI_TOKEN=<上一步打印的 token>
+
+# 3. 启动；地址必须是证书 SAN 里的 127.0.0.1 或 10.63.59.6，不能是 0.0.0.0
+.venv/bin/rag-store-tui --url https://127.0.0.1:8765
+```
+
+登录屏出现后按 **Enter** 才会真正连接。常见误判：不设 `SSL_CERT_FILE`
+时登录屏报"地址不可达"，看起来像网络故障，实际是证书未被信任。
+
+如果是从自己的电脑 SSH 进来操作，或想让 TUI 跑在别处，见
+[`docs/TUI远程登录.md`](docs/TUI远程登录.md)。
 
 ## 命令行工具
 

@@ -1,8 +1,8 @@
 """The graph page: search entities, inspect one, walk its neighbours.
 
 Read-only by design — the graph belongs to the LightRAG engine, and a gateway
-write would leave the engine's own state disagreeing with the store
-(`docs/TUI-DESIGN.md` §7.6). `entity_id` is Unicode; nothing here may assume
+write would leave the engine's own state disagreeing with the store.
+`entity_id` is Unicode; nothing here may assume
 ASCII, because Chinese entity names are the normal case.
 """
 from __future__ import annotations

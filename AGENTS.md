@@ -26,8 +26,8 @@ rag_store/               Python package (import root)
 docs/API.md            the contract an outside team codes against
 docs/功能说明.md        what the service can do (capability overview)
 docs/TUI功能说明.md     TUI operator manual
-docs/TUI-DESIGN.md     TUI design decisions
-docs/远程访问.md        remote access: API + TUI from another machine
+docs/远程访问.md        rag-workbench connecting to the three backends
+docs/TUI远程登录.md      SSH into the gateway host and run the TUI
 tests/                 in-process contract tests (no backends needed)
 Dockerfile             two-stage build, non-root, /data volume (the release artifact)
 pyproject.toml
