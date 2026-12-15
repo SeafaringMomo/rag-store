@@ -45,8 +45,15 @@ def access_app(monkeypatch, tmp_path):
     store.set_grant("member", "bucket", "scratch", write=True)
 
     vector, objects, graph = FakeVectorStore(), FakeObjectStore(), FakeGraphStore()
+    # `oauth` explicitly: `_role_of` treats every caller as the owner in `dev`
+    # mode (the dev token is the deployment owner), so a fixture that inherited
+    # `dev` from the checkout's `.env` would make every member case an admin.
+    # This file tests the role/grant model, which only exists in oauth mode.
+    import dataclasses
+
+    settings = dataclasses.replace(rest.load_settings(), auth_mode="oauth")
     ctx = rest.RestContext(
-        settings=rest.load_settings(), audit=rest.AuditLog(tmp_path / "audit.sqlite3"),
+        settings=settings, audit=rest.AuditLog(tmp_path / "audit.sqlite3"),
         vector=vector, objects=objects, graph=graph, access=store,
         policies=PolicyStore(store), limiter=SQLiteRateLimiter(store))
 
@@ -171,6 +178,59 @@ def test_an_admin_reaches_every_database_without_a_grant(access_app) -> None:
     assert response.status_code == 200
 
 
+def test_the_dev_token_is_the_owner_in_dev_mode(monkeypatch, tmp_path) -> None:
+    """`dev` mode hands out one token and calls it the deployment owner.
+
+    Its subject is not a row in `users`, so resolving the role like any other
+    caller made it a `member`; a member needs a grant for every database and
+    bucket, so with the access store present the dev token could read **no**
+    backend. That broke the documented bootstrap — the dev token is how the
+    first admin and member accounts get created.
+    """
+    import dataclasses
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+    from starlette.testclient import TestClient
+
+    import rag_store.rest as rest
+    import rag_store.sdk.auth as auth
+    from rag_store.gateway.access import AccessStore
+    from rag_store.gateway.presentation import PolicyStore
+    from rag_store.gateway.ratelimit import SQLiteRateLimiter
+    from tests.test_mcp_rest import (FakeGraphStore, FakeObjectStore, FakeVectorStore,
+                                     settings_for)
+
+    store = AccessStore(tmp_path / "access.sqlite3")
+    # A user row exists, but none for the dev subject: that is the situation
+    # that used to demote the dev token to member.
+    store.put_user("someone", role="member", password="pw")
+    settings = dataclasses.replace(settings_for(tmp_path), auth_mode="dev")
+    ctx = rest.RestContext(
+        settings=settings, audit=rest.AuditLog(tmp_path / "audit.sqlite3"),
+        vector=FakeVectorStore(), objects=FakeObjectStore(), graph=FakeGraphStore(),
+        access=store, policies=PolicyStore(store),
+        limiter=SQLiteRateLimiter(store))
+    monkeypatch.setattr(rest, "rest_context", lambda s=None: ctx)
+    # Same identity `StaticTokenVerifier` produces: subject == its client_id.
+    monkeypatch.setattr(rest, "_caller", lambda request: auth.Caller(
+        client_id="dev", subject="dev", scopes=frozenset({"rag:read", "rag:write",
+                                                          "rag:admin"})))
+    app = Starlette(routes=[Mount("/v1", routes=rest.routes())])
+    app.state.rest = ctx
+    client = TestClient(app)
+
+    for path in ("/v1/vector/collections?database=apptest_database",
+                 "/v1/objects", "/v1/graph/nodes", "/v1/users"):
+        response = client.get(path, headers=AUTH)
+        assert response.status_code == 200, (path, response.text)
+
+    # And it can create the first account, which is the whole point.
+    created = client.post("/v1/users", headers=AUTH,
+                          json={"subject": "first", "role": "admin", "password": "pw"})
+    assert created.status_code == 201
+    assert store.get_user("first").role == "admin"
+
+
 def test_a_member_cannot_omit_the_database_to_land_on_the_default(access_app) -> None:
     """Forgetting the parameter must not silently reach the default resource."""
     client, vector, objects, graph, store, as_user = access_app
@@ -179,7 +239,12 @@ def test_a_member_cannot_omit_the_database_to_land_on_the_default(access_app) ->
     # check uses the resolved name, not that omission always fails.
     store.set_grant("member", "milvus_database", "default")
     store.set_grant("member", "milvus_database", "")
-    settings_default = client.app.state.rest.settings.milvus_database or "default"
+    from rag_store.sdk.settings import normalize_milvus_database
+
+    # The gate resolves the default in its Milvus spelling, so compare with
+    # that, not with the raw configured string.
+    settings_default = (normalize_milvus_database(
+        client.app.state.rest.settings.milvus_database) or "default")
 
     granted = client.get("/v1/vector/collections", headers=AUTH)
 
@@ -187,6 +252,53 @@ def test_a_member_cannot_omit_the_database_to_land_on_the_default(access_app) ->
     assert granted.status_code in (200, 403)
     if granted.status_code == 403:
         assert granted.json()["detail"]["name"] == settings_default
+
+
+def test_a_default_database_grant_uses_the_name_milvus_actually_opens(
+        access_app) -> None:
+    """A configured name with a hyphen must be checked in its Milvus spelling.
+
+    `MILVUS_DATABASE=apptest-database` is created and queried as
+    `apptest_database` (Milvus allows only letters, digits and `_`). The grant
+    check used the raw configured string, so a grant for the Milvus spelling
+    could never satisfy it: a member was refused the gateway's own default
+    database (`403 ... milvus_database 'apptest-database'`) while the backend
+    was reading `apptest_database`.
+    """
+    import dataclasses
+
+    client, vector, objects, graph, store, as_user = access_app
+    ctx = client.app.state.rest
+    ctx.settings = dataclasses.replace(ctx.settings, milvus_database="apptest-database")
+    as_user("member")
+    # Grant the name the *backend* opens, not the configured spelling.
+    store.set_grant("member", "milvus_database", "apptest_database")
+
+    response = client.get("/v1/vector/collections", headers=AUTH)
+
+    assert response.status_code == 200
+    assert vector.upserts == [] and vector.dropped == []
+
+
+def test_an_explicit_database_is_normalized_before_the_grant_check(
+        access_app) -> None:
+    """`?database=apptest-database` must be checked as `apptest_database`.
+
+    Otherwise the grant is matched under one spelling while Milvus opens the
+    other: the request is refused even though the grant names the database the
+    gateway actually reads. The same value must also reach the store unchanged,
+    or a grant check could pass and the client still open the wrong database.
+    """
+    client, vector, objects, graph, store, as_user = access_app
+    as_user("member")
+    store.set_grant("member", "milvus_database", "apptest_database")
+
+    response = client.get(
+        "/v1/vector/collections?database=apptest-database", headers=AUTH)
+
+    assert response.status_code == 200
+    # The store was opened with the normalized name, not the raw query value.
+    assert vector.last_database == "apptest_database"
 
 
 def test_object_routes_are_gated_by_bucket(access_app) -> None:

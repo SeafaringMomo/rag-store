@@ -286,6 +286,14 @@ def test_module_entry_starts_the_server(monkeypatch) -> None:
         raise SystemExit(0)          # stop before binding a socket
 
     monkeypatch.setattr(uvicorn, "run", fake_run)
+    # Patch `load_settings` on the *settings module* too: `run_module` re-executes
+    # the gateway in a fresh namespace, so its `from ... import load_settings`
+    # rebinds from the source module and an attribute patched only on
+    # `gateway_main` would not be seen. Without this the test read the
+    # developer's real `.env`, and a stale `dev` + public-bind config made it
+    # fail with the bind guard's RuntimeError.
+    monkeypatch.setattr("rag_store.sdk.settings.load_settings",
+                        lambda: settings_for(Path("/tmp")))
     monkeypatch.setattr(gateway_main, "load_settings",
                         lambda: settings_for(Path("/tmp")))
     monkeypatch.setattr(gateway_main, "build_app", lambda settings: object())

@@ -43,12 +43,16 @@ class FakeVectorStore:
     def __init__(self) -> None:
         self.upserts: list[dict] = []
         self.dropped: list[str] = []
+        # Which database the gateway asked for; a test can assert that the
+        # grant check and the store agree on one spelling.
+        self.last_database: str | None = None
 
     def health(self) -> dict:
         return {"status": "connected", "uri": "http://fake:19530", "database": "default",
                 "collections": ["tmp_documents"]}
 
-    def client(self, **_: object):
+    def client(self, **kwargs: object):
+        self.last_database = kwargs.get("database")  # type: ignore[assignment]
         return object()
 
     def list_collections(self, _client) -> dict:

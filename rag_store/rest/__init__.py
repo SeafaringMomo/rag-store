@@ -42,7 +42,8 @@ from rag_store.gateway.access import (RESOURCE_BUCKET, RESOURCE_MILVUS_DB,
                                      ROLE_MEMBER)
 from rag_store.sdk.auth import (ALL_SCOPES, SCOPE_ADMIN, SCOPE_READ, SCOPE_WRITE, Caller,
                                  ERROR_UNAUTHORIZED, caller_from_token)
-from rag_store.sdk.settings import Settings, load_settings
+from rag_store.sdk.settings import (Settings, load_settings,
+                                    normalize_milvus_database)
 from rag_store.vector import contracts as vector_contracts
 from rag_store.vector.service import (CollectionNotFound, VectorStore,
                                       VectorStoreError)
@@ -298,13 +299,28 @@ def _require(caller: Caller, scope: str) -> None:
 
 # ----------------------------------------------------------- authorization
 def _role_of(ctx: RestContext, caller: Caller) -> str:
-    """The caller's role, or `admin` when no access store is configured.
+    """The caller's role; the dev token is the owner in `dev` mode.
 
     A gateway with no `access` store is a single-user deployment: the one token
     is the owner. Making that explicit here keeps every handler free of
     `if access is None` branches.
+
+    The static dev token must be the owner in `dev` mode too. Its subject is
+    `"dev"`, which is not a row in `users`, so resolving it like any other
+    caller made it a `member` — and a member needs an explicit grant for every
+    database and bucket. The result was that the one credential `dev` mode
+    exists to hand out could not read any backend, and the bootstrap path
+    (create the first accounts with the dev token) worked only for `/v1/users`.
+    `dev` is documented as "all scopes, the deployment owner"; this matches it.
+
+    This is not a hole for `oauth`: the dev verifier is only installed when
+    `auth_mode` is `dev`, so no oauth caller can reach this branch.
     """
     if ctx.access is None:
+        return ROLE_ADMIN
+    if ctx.settings.auth_mode.lower() == "dev":
+        # Only a caller the dev verifier authenticated has a subject here at
+        # all; an oauth token cannot be presented in dev mode.
         return ROLE_ADMIN
     user = ctx.access.get_user(caller.subject) if caller.subject else None
     if user is None or not user.enabled:
@@ -319,8 +335,15 @@ def _is_admin(ctx: RestContext, caller: Caller) -> bool:
 
 
 def _milvus_default(settings: Settings) -> str:
+    """The default database, spelled the way the backend opens it.
+
+    The configured name (`apptest-database`) is normalized by Milvus to
+    `apptest_database`. A grant for the *configured* spelling would therefore
+    never match, so a member would be refused the gateway's own default
+    database. `StorageEndpoints.milvus_database` is the single normalizer.
+    """
     raw = (settings.milvus_database or "").strip()
-    return raw or "default"
+    return normalize_milvus_database(raw) or "default"
 
 
 def _authorize(ctx: RestContext, caller: Caller, resource: str, name: str,
@@ -354,15 +377,20 @@ def _requested_name(request: Request, resource: str,
 
     Admins may omit it and get the configured default. Members must name one:
     see `_authorize`, which rejects an empty name for a member.
+
+    A Milvus name is normalized here, before either the grant check or the
+    store sees it. Passing `?database=apptest-database` would otherwise be
+    authorized under one spelling and opened under another (Milvus rewrites
+    `-` to `_`), so a grant could match the check but not the connection.
     """
     raw = request.query_params.get("database") if resource != RESOURCE_BUCKET \
         else request.query_params.get("bucket")
+    if resource == RESOURCE_MILVUS_DB:
+        return normalize_milvus_database(raw) if raw else _milvus_default(settings)
     if raw:
         return raw
     if resource == RESOURCE_BUCKET:
         return settings.minio_bucket
-    if resource == RESOURCE_MILVUS_DB:
-        return _milvus_default(settings)
     if resource == RESOURCE_NEO4J_DB:
         return settings.neo4j_database
     return ""

@@ -248,5 +248,20 @@ class StorageEndpoints:
 
     def milvus_database(self) -> str:
         raw = (self.settings.milvus_database or "").strip()
-        cleaned = "".join(c if c.isalnum() or c == "_" else "_" for c in raw)
+        cleaned = normalize_milvus_database(raw)
         return cleaned
+
+
+def normalize_milvus_database(name: str) -> str:
+    """The database name Milvus itself will be addressed with.
+
+    Milvus only accepts letters, digits and `_`, so a configured
+    `apptest-database` is created and queried as `apptest_database`. The
+    *authorization* name must match what the backend actually opens, or a grant
+    written for the configured spelling can never be satisfied: a member is
+    refused a database that the gateway is in fact reading.
+
+    Lives next to `StorageEndpoints.milvus_database` on purpose — the REST
+    grant check and the vector client must not normalize differently.
+    """
+    return "".join(c if c.isalnum() or c == "_" else "_" for c in (name or "").strip())
