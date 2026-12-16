@@ -7,8 +7,10 @@
 
 以容器方式部署，不发布 Python wheel，不与任何具体 RAG 应用耦合。
 
-接口契约、配置项全表、权限模型与错误语义见
-[`docs/API.md`](docs/API.md)。本文只说明项目结构、功能范围与使用方法。
+接口契约与错误语义见 [`docs/API.md`](docs/API.md)，配置项与部署参数见
+[`docs/配置说明.md`](docs/配置说明.md)，权限模型见
+[`docs/权限说明.md`](docs/权限说明.md)。本文只说明项目结构、功能范围与
+使用方法。
 
 ## 1. 仓库结构
 
@@ -23,6 +25,8 @@ rag_store/                 该仓库根目录
     gateway/               组装、OAuth 2.1、用户权限、TLS、health、可选 MCP 挂载
     tui/                   运维终端（独立工具，不在镜像内）
   docs/API.md              对外接口契约（REST 为主，MCP 差异单列）
+  docs/配置说明.md          配置项、数据文件、绑定地址与 TLS
+  docs/权限说明.md          身份、资源授权、配额与响应层控制
   docs/TUI功能说明.md       运维终端的操作手册
   docs/rag-workbench接入方法.md  rag-workbench 接入 Milvus / MinIO / Neo4j
   tests/                   进程内契约测试（不需要 Milvus / MinIO / Neo4j）
@@ -73,7 +77,7 @@ MCP 默认关闭（`RAG_STORE_MCP_ENABLED=false`），原因是其 Streamable HT
 
 权限分三层：账号角色（`admin` / `member`）、资源级授权（按库/桶精确匹配）、
 配额限流。另有响应层控制：字段隐藏与敏感词脱敏。细节见
-[`docs/API.md`](docs/API.md) 第 2、8 节。
+[`docs/权限说明.md`](docs/权限说明.md)。
 
 ### 3.3 大文件
 
@@ -94,7 +98,7 @@ cp .env.example .env             # 填写 Milvus / MinIO / Neo4j 地址与凭据
 
 `.env` 含密钥，已被 `.gitignore` 忽略，不应提交。容器部署不使用 `.env`，
 直接通过环境变量传入；`RAG_STORE_HOME` 指定相对路径的根（容器内为
-`/data`）。全部配置项见 [`docs/API.md`](docs/API.md) 第 7 节与
+`/data`）。全部配置项见 [`docs/配置说明.md`](docs/配置说明.md) 与
 `.env.example`。
 
 开发环境使用仓库自带的虚拟环境：
@@ -121,7 +125,7 @@ docker run --rm -p 10.63.59.6:8765:8765 -v rag-store-data:/data \
 ```
 
 默认监听 `127.0.0.1:8765`。对外提供服务前需完成 TLS 与绑定地址配置，见
-[`docs/API.md`](docs/API.md) 第 3.3 节。
+[`docs/配置说明.md`](docs/配置说明.md) 第 4、5 节。
 
 ## 6. 使用
 
@@ -152,7 +156,7 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
   "$BASE/v1/vector/collections?database=apptest_database"
 ```
 
-完整接口与请求/响应模型见 [`docs/API.md`](docs/API.md) 第 5 节。
+完整接口与请求/响应模型见 [`docs/API.md`](docs/API.md)。
 
 ### 6.3 接入方式
 

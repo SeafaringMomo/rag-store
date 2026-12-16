@@ -24,6 +24,8 @@ rag_store/               Python package (import root)
   gateway/             assembly, OAuth 2.1, users/grants/quotas, private CA, health
   tui/                 operator terminal (separate tool, not in the image)
 docs/API.md            the contract an outside team codes against
+docs/配置说明.md        configuration, data files, bind address and TLS
+docs/权限说明.md        identities, resource grants, quotas, response filtering
 docs/TUI功能说明.md     TUI operator manual (install, login, pages, remote use)
 docs/rag-workbench接入方法.md  rag-workbench connecting to the three backends
 tests/                 in-process contract tests (no backends needed)

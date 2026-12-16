@@ -8,7 +8,8 @@
 | MCP（Streamable HTTP） | `/mcp/*` | 兼容适配层，默认关闭 | Claude Desktop、MCP Inspector、官方 SDK |
 
 两个协议面共享同一套后端实现、同一套鉴权、同一套审计，返回相同的数据模型。
-本文档以 REST 为主，MCP 的差异单列在第 6 节。
+本文档定义请求/响应契约；配置与部署见 [`配置说明.md`](配置说明.md)，权限
+模型见 [`权限说明.md`](权限说明.md)。
 
 - 版本：`0.2.0`（响应体 `version` 字段一致）
 - 基址：`RAG_STORE_PUBLIC_URL`；未设置时为
@@ -56,14 +57,11 @@ Authorization: Bearer <access_token>
 
 | 模式 | 适用 | 如何拿 token |
 | --- | --- | --- |
-| `dev` | 内网联调、测试、**自举建号** | 直接用部署方给的 `RAG_STORE_DEV_TOKEN`，拥有全部 scope **且是部署 owner**（对所有库/桶免授权） |
+| `dev` | 内网联调、测试、自举建号 | 直接使用 `RAG_STORE_DEV_TOKEN` |
 | `oauth` | 生产 | OAuth 2.1 授权码 + PKCE，见第 3 节 |
 
-`dev` 模式下 `RAG_STORE_DEV_TOKEN` 的 subject 是 `dev`，网关把**整个 dev 模式
-的调用者视为 owner**：`rag:read/write/admin` 全部可用，资源级授权（数据库/
-桶）也全部放行，即使 `access.sqlite3` 里已有用户和授权表。这是刻意的——
-`dev` 模式的存在意义就是"一个 token 打通"，也是创建第一个管理员/普通账号的
-路径（见 §8 自举）。`oauth` 模式不经过这条分支，那里仍严格按角色与授权检查。
+`dev` 模式下该 token 视为部署 owner：拥有全部 scope，且所有库与桶免授权。
+两种模式的身份与授权语义见 [`权限说明.md`](权限说明.md) 第 6.4、6.5 节。
 
 ### 2.3 scope
 
@@ -168,58 +166,6 @@ POST /token
 
 > `code` 是先校验、后消费：PKCE 或 redirect 校验失败时 code 仍可重试，
 > 只有成功换到 token 才作废。
-
-### 3.3 绑定地址与 TLS
-
-网关承载 bearer token 和明文确认表单，因此：
-
-- 默认只允许绑定回环地址。
-- 容器需要绑 `0.0.0.0`，必须同时满足：`RAG_STORE_ALLOW_PUBLIC_BIND=true`、
-  `RAG_STORE_AUTH_MODE=oauth`、`RAG_STORE_ADMIN_PASSWORD` 非空，否则拒绝启动。
-TLS 有两种受支持的方式，选其一：
-
-**A. 网关自带（`RAG_STORE_TLS=auto`）** —— 适合单机内网部署：
-
-```bash
-RAG_STORE_GATEWAY_HOST=0.0.0.0
-RAG_STORE_ALLOW_PUBLIC_BIND=true
-RAG_STORE_AUTH_MODE=oauth
-RAG_STORE_TLS=auto
-RAG_STORE_TLS_HOSTS=10.63.59.6           # 证书 SAN；不填则只用主机名与回环
-RAG_STORE_PUBLIC_URL=https://10.63.59.6:8765
-```
-
-首次启动在 `data/pki/` 生成根证书与服务端证书。将根证书 `ca.crt` 分发到各
-客户端，用于校验网关的服务端证书：
-
-```bash
-rag-store-pki ca-out --copy-to /tmp/rag-store-ca.crt
-rag-store-pki status      # 查看 SAN 与到期日
-rag-store-pki renew       # 到期前 30 天会告警，用这个续
-```
-
-客户端信任后 `https://10.63.59.6:8765` 直接可用。curl 测试：
-
-```bash
-curl --cacert data/pki/ca.crt https://10.63.59.6:8765/healthz
-```
-
-**B. 前置反向代理** —— 适合多实例或已有 nginx/caddy 的场景：网关绑回环，
-`RAG_STORE_PUBLIC_URL` 填代理地址，`RAG_STORE_TLS=off`。
-
-> `RAG_STORE_TLS=auto` 的证书含有 IP SAN（`IP Address:10.63.59.6`），
-> 不是 DNS 名——这是自签证书最常见的失败点。
->
-> **根私钥 `ca.key` 等同最高凭据**：它能签发任意名字的证书。保持 0600、
-> 不进镜像、不进 git。丢了它就必须让所有客户端重新信任；泄露它则等于
-> 你能伪造任意站点。
->
-> 证书**不会**自动续期。到期当天所有客户端同时报 "connection is not
-> private"，看起来像网络故障。`rag-store-pki status` 检查，`renew` 续期。
->
-> 这不等于客户端认证：任何拿到 `ca.crt` 的人仍可连接，仍需通过同意页。
-
----
 
 ## 4. 通用约定
 
@@ -687,21 +633,8 @@ GET /v1/audit?limit=100&status=&tool=&server=&since=   # rag:admin
 
 ### 5.9 用户与授权（`rag:admin`）
 
-控制"哪个外部应用能访问哪个资源"。三层，互相独立：
-
-| 层 | 作用 | 存储 |
-| --- | --- | --- |
-| 身份 | 谁在调用：`subject` + `role`（`admin` / `member`） | `users` 表 |
-| 授权 | 能访问哪个 database / bucket，能否写 | `grants` 表 |
-| 配额 | 一段时间内的调用次数 | `quotas` 表 |
-
-**资源类型固定三种**，对应三个后端真实提供的隔离单元：
-
-| `resource` | 对应 | 说明 |
-| --- | --- | --- |
-| `milvus_database` | Milvus 的 database | |
-| `neo4j_database` | Neo4j 的 database | |
-| `bucket` | MinIO 的 bucket | **MinIO 没有 database 层**，bucket 就是它的隔离单元 |
+权限模型（三层结构、资源类型、缺省资源、配额默认值与响应层控制）见
+[`权限说明.md`](权限说明.md)。本节仅列出接口与请求/响应模型。
 
 #### 用户
 
@@ -718,7 +651,7 @@ POST /v1/users
 
 - `role`：`admin` 可访问一切且绕过授权检查；`member` 只能访问被显式授权的资源。
 - `password` 仅在 `auth_mode=oauth` 时用于同意页登录；省略则保留原密码。
-- **不能删除自己**：避免管理员把自己锁在外面（`422`）。
+- 不能删除自己（`422`），避免管理员把自己锁在外面。
 
 #### 授权
 
@@ -734,18 +667,8 @@ PUT /v1/users/workbench/grants
 ```
 
 - `write: false` 只允许读；写操作需要 `write: true`。
-- 授权按**精确名字**匹配，没有通配符。
-- 未授权访问返回 `403 insufficient_scope`，`detail` 里带 `resource` / `name` / `write`。
-
-#### 调用时如何指定资源
-
-| 后端 | 参数 | 缺省值 |
-| --- | --- | --- |
-| Milvus | `?database=` | `MILVUS_DATABASE`（或 `default`） |
-| Neo4j | `?database=` | `NEO4J_DATABASE` |
-| MinIO | `?bucket=` | `MINIO_BUCKET` |
-
-**缺省值同样受检查。** 普通用户不传参数时会落到配置的默认库，如果没被授权就是 `403`——不会因为"忘了写参数"而访问到别处。
+- 授权按精确名字匹配，没有通配符。
+- 未授权访问返回 `403 insufficient_scope`，`detail` 带 `resource` / `name` / `write`。
 
 #### 配额
 
@@ -762,29 +685,12 @@ PUT /v1/users/workbench/quota
 
 - 超出返回 `429 too_many_requests`，带 `Retry-After` 头与 `detail.reset_at`。
 - `max_calls: 0` 表示不限制。
-- **默认窗口 3600 秒、默认上限 200 次**；未显式配置时普通用户也受此限制。
-- **管理员默认豁免**；为管理员显式设置配额后才生效。
-- 实现是 SQLite 固定窗口，属**软限流**：窗口边界处最多可放过约 `2 × max_calls`，高并发下计数可能略超。这是有意的取舍，见 `rag_store/gateway/ratelimit.py`。
+- 默认值与管理员豁免规则见 [`权限说明.md`](权限说明.md) 第 4 节。
 
-#### 字段隐藏与脱敏
+#### 响应字段策略
 
-第一层授权管"能不能访问"，这一层管"返回什么"。
-
-- **字段隐藏**按角色生效，默认策略：
-
-| 资源 | 普通用户看不到 |
-| --- | --- |
-| `bucket` | `etag`、`last_modified`、`presign.url` |
-| `milvus_database` | `row_count` |
-| `neo4j_database` | `description` |
-
-  可用 `field_policies` 表覆盖。字段路径支持嵌套（`presign.url`）与列表（`edges[].description`）；规则按字段名递归匹配，不必为每层都写 `[]`。
-
-- **`presign.url` 默认对普通用户隐藏**——它等于一个可直接读取字节的凭据。普通用户因此无法走预签名直连，只能通过 `GET /v1/objects/{key}` 读内联内容（受 `RAG_STORE_MAX_INLINE_KB` 限制）。
-
-- **敏感词脱敏**基于 `redaction_terms` 表，替换为 `***`。作用于自由文本字段（`description`、`error`、`content`、`title` 等），**不作用于标识符**（`entity_id`、对象 `key`）——改写标识符会让数据无法定位。多个词重叠时优先匹配最长的。
-
-**注意**：字段隐藏与脱敏是展示层控制，数据仍在库里。若外部应用能直连 MinIO/Milvus，这些规则不构成保护；它们只在经由网关访问时有效。
+字段隐藏与敏感词脱敏按角色生效，可能省略响应中的部分字段。策略与默认值见
+[`权限说明.md`](权限说明.md) 第 5 节。
 
 ---
 
@@ -947,125 +853,12 @@ test_api_document_lists_every_route` 保证新增路由必须同步写进本文�
 
 ---
 
-## 7. 配置参考
+## 7. 相关文档
 
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `RAG_STORE_GATEWAY_HOST` | `127.0.0.1` | 监听地址；非回环需 `ALLOW_PUBLIC_BIND` |
-| `RAG_STORE_GATEWAY_PORT` | `8765` | 监听端口 |
-| `RAG_STORE_PUBLIC_URL` | 空 | 对外基址，OAuth issuer 与 `rest_base` 都用它 |
-| `RAG_STORE_AUTH_MODE` | `dev` | `dev` 或 `oauth` |
-| `RAG_STORE_DEV_TOKEN` | `dev-token` | dev 模式静态 token |
-| `RAG_STORE_DEV_SCOPES` | `rag:read,rag:write,rag:admin` | dev token 的 scope |
-| `RAG_STORE_ADMIN_PASSWORD` | 空 | oauth 确认页密码；空则禁止签发 token |
-| `RAG_STORE_ALLOW_PUBLIC_BIND` | `false` | 允许非回环绑定；要求 oauth + 密码 |
-| `RAG_STORE_REST_ENABLED` | `true` | 是否暴露 `/v1` |
-| `RAG_STORE_MCP_ENABLED` | `false` | 是否挂载 `/mcp/*` |
-| `RAG_STORE_MAX_INLINE_KB` | `1024` | 对象内联上限 |
-| `RAG_STORE_MAX_BODY_MB` | `8` | 请求体上限 |
-| `RAG_STORE_PRESIGN_TTL` | `900` | 预签名默认有效期（秒） |
-| `RAG_STORE_TOKEN_TTL` | `3600` | access token 有效期 |
-| `RAG_STORE_REFRESH_TTL` | `2592000` | refresh token 有效期 |
-| `RAG_STORE_SERVICE_VERSION` | `0.2.0` | 对外报告的版本 |
-| `RAG_STORE_HOME` | 项目根 | `.env` 与相对路径的根；容器里为 `/data` |
-| `RAG_STORE_AUDIT_DATABASE` | `data/audit.sqlite3` | 审计库；OAuth 库放在同目录 |
-| `MILVUS_URI` / `MILVUS_TOKEN` / `MILVUS_DATABASE` | — | Milvus。库名会归一化：非字母数字转 `_` |
-| `MILVUS_COLLECTION` | `tmp_documents` | 调用方未指定集合时的默认值 |
-| `MINIO_ENDPOINT` / `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` / `MINIO_BUCKET` | — | MinIO |
-| `MINIO_SECURE` | `false` | MinIO 是否走 TLS |
-| `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` / `NEO4J_DATABASE` | — | Neo4j |
-| `NEO4J_WORKSPACE` / `KB_NEO4J_WORKSPACE` | `base` | 节点标签，必须与查询端一致 |
-| `NEO4J_BATCH_SIZE` | `1000` | 图批量写的事务大小 |
-| `RAG_STORE_TLS` | `off` | `off` / `auto`（自带 CA）/ `manual`（自备证书） |
-| `RAG_STORE_TLS_HOSTS` | — | 证书额外 SAN，逗号分隔（IP 或域名） |
-| `RAG_STORE_TLS_DIRECTORY` | `data/pki` | `auto` 模式的证书目录 |
-| `RAG_STORE_TLS_CERT` / `RAG_STORE_TLS_KEY` | — | `manual` 模式必填 |
-| `RAG_STORE_RATE_LIMIT_ENABLED` | `false` | 启用按用户的配额限流 |
-
-旧名 `MCP_*` 已不再读取；仍在使用它的部署会拿到上述默认值。
-
-## 8. 权限模型的实现说明
-
-### 数据在哪
-
-`RAG_STORE_AUDIT_DATABASE` 同目录下的 `access.sqlite3`（容器里即 `/data`）。与审计库分开是因为两者的保留策略不同：审计可以定期清理，权限不能。
-
-### 调用链
-
-```
-/v1 请求
-  → _RestAuthMiddleware     认证：token → Caller(subject, scopes)
-  → _route 包装器
-      → _require(scope)     粗粒度：rag:read / write / admin
-      → _check_rate()       配额（429）
-      → _authorize()        资源级：这个 subject 能用这个 database/bucket 吗（403）
-      → handler             调用 store，带 database/bucket 参数
-      → _apply_presentation 字段隐藏 + 敏感词脱敏
-      → _audit()            审计（含真实 bytes_in / bytes_out）
-```
-
-**顺序是有意的**：配额在授权之前，免得一次拒绝的越权请求也消耗配额；展示层在最后，因此错误响应同样受字段策略约束。
-
-### 三个后端的边界
-
-| 后端 | 隔离单元 | 实现 |
-| --- | --- | --- |
-| Milvus | database | `MilvusClient(db_name=...)`，按库缓存客户端 |
-| Neo4j | database | `session(database=...)`，driver 池共享 |
-| MinIO | **bucket** | 无 database 层；`bucket` 参数贯穿所有对象方法 |
-
-### 管理员与普通用户
-
-| | 管理员 | 普通用户 |
-| --- | --- | --- |
-| 资源访问 | 全部，无需授权 | 仅显式授权的 |
-| 缺省资源 | 用配置默认值 | 同样落到默认值，但会检查授权 |
-| 配额 | 默认豁免 | 默认 3600 秒 / 200 次 |
-| 字段可见性 | 全部 | 按 `field_policies`（默认隐藏若干） |
-| 敏感词 | 默认不脱敏 | 按 `redaction_terms` |
-
-`role` 与 `scope` 是两回事：`role` 决定能访问哪些资源，`scope` 决定能进哪些路由。一个 `role=admin` 但只有 `rag:read` 的 token 进不了 `/v1/users`——这是有意的，便于给管理员发只读凭据。
-
-### 已知限制
-
-- **软限流**：SQLite 固定窗口，边界处最多可放过约 `2 × max_calls`。
-- **展示层不是访问控制**：字段隐藏与脱敏只作用于经由网关的响应；能直连 MinIO/Milvus 的应用不受约束。
-- **`presign.url` 对普通用户隐藏**，因此普通用户无法直连大文件，只能读内联（受 `MAX_INLINE_KB` 限制）。
-- **无资源级审计细分**：审计记录 `tool` 与 `target`，不记录被访问的 database —— 加 `database` 列需要迁移。
-- **`neighbors` / `subgraph` 存在跨 workspace 泄漏**：目标节点未加标签约束，当前以 database 级权限为边界，尚未修复。
-- **TLS 不等于客户端认证**：持有 `ca.crt` 的任何人均可连接，仍需通过同意页；双向证书（mTLS）未实现。
-
-### OAuth 模式下的身份
-
-`auth_mode=oauth` 时，同意页（`/authorize/consent`）认证的是**用户账号**，不是管理员密码：
-
-- 有用户时：页面问用户名 + 密码，token 的 `subject` 就是该账号，`role` 由 `users` 表决定。
-- 无用户时：回退到管理员密码，`subject` 为 `operator`。这是自举路径——第一个 token 不可能要求先有 token 才能创建用户。
-
-登录失败时页面**重新渲染**而不是重定向：待处理的授权请求仍然有效，不用从头再来。
-
-"用户不存在"与"密码错误"返回**同一条消息**，否则同意页会变成用户名枚举工具。
-
-**自举顺序**：
-
-1. 临时把网关切到 `dev` 模式（`RAG_STORE_AUTH_MODE=dev`，绑回环），用
-   `RAG_STORE_DEV_TOKEN` 调 `POST /v1/users` 建第一个管理员，再切回 `oauth`。
-   `dev` 模式下这个 token 是部署 owner：`/v1/users` 可写，向量/对象/图谱
-   全部可读，不需要任何 grant。
-   - `RAG_STORE_DEV_TOKEN` 本身**不要求**临时关掉 `0.0.0.0` 之外的其他配置，
-     但 **`dev` + 非回环绑定会被安全门拒绝启动**，所以这一步必须把
-     `RAG_STORE_GATEWAY_HOST` 设成 `127.0.0.1`（建完号再改回 `0.0.0.0`）。
-   - `store_token.py` 与 TUI 的 `/authorize`、`/token` 在 `dev` 模式不注册，
-     建号完成后必须先切回 `oauth` 才能取 token。
-2. 之后 OAuth 同意页用该账号登录，token 带上正确的 `subject` 与角色
-3. 管理员在 TUI 用户页管理其余账号
-
-> `dev` 模式也可以直接建普通账号并加授权（`POST /v1/users` 设
-> `role: "member"`，`PUT /v1/users/{subject}/grants` 加库/桶），这样切回
-> `oauth` 后工作台账号已经就绪，不必先有管理员 token 才能配权限。
-
-> 只有账号角色还不够：token 的 `scope` 上限由 OAuth 客户端登记时决定。
-> `workbench` 只登记了 `rag:read`/`rag:write`，所以即便用管理员账号登录，
-> 拿到的 token 也进不了 `/v1/users` 与 `/v1/audit`。需要时补登记该 scope
-> （`rag-store-seed-client` 全量覆盖参数）或换一个客户端。
-
+| 主题 | 文档 |
+| --- | --- |
+| 配置项全表、`.env`、数据文件、绑定地址、TLS | [`配置说明.md`](配置说明.md) |
+| 身份、资源授权、配额、字段隐藏与脱敏、已知限制 | [`权限说明.md`](权限说明.md) |
+| 运维终端 | [`TUI功能说明.md`](TUI功能说明.md) |
+| rag-workbench 接入 | [`rag-workbench接入方法.md`](rag-workbench接入方法.md) |
+| 项目结构、功能与使用方法 | [`../README.md`](../README.md) |
