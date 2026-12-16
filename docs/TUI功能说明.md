@@ -201,9 +201,6 @@ rag-store-pki ca-out --copy-to /tmp/rag-store-ca.crt
 scp operator@10.63.59.6:/tmp/rag-store-ca.crt ~/rag-store-ca.crt
 ```
 
-不得以 `server.crt` 代替 `ca.crt`：Python 的 `ssl` 与 `httpx` 会报
-`unable to get local issuer certificate`。
-
 ### 4.3 两种方式对比
 
 | 项目 | 方式 A（TUI 在服务器） | 方式 B（TUI 在本地） |

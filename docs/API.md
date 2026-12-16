@@ -189,9 +189,8 @@ RAG_STORE_TLS_HOSTS=10.63.59.6           # 证书 SAN；不填则只用主机名
 RAG_STORE_PUBLIC_URL=https://10.63.59.6:8765
 ```
 
-首次启动在 `data/pki/` 生成根证书与服务端证书。分发给客户端的是 **`ca.crt`
-（根证书），不是 `server.crt`**——`server.crt` 只由网关自己出示；Python 的
-`ssl`/`httpx` 拿它当信任锚会报 `unable to get local issuer certificate`。
+首次启动在 `data/pki/` 生成根证书与服务端证书。将根证书 `ca.crt` 分发到各
+客户端，用于校验网关的服务端证书：
 
 ```bash
 rag-store-pki ca-out --copy-to /tmp/rag-store-ca.crt
@@ -1033,6 +1032,8 @@ test_api_document_lists_every_route` 保证新增路由必须同步写进本文�
 - **展示层不是访问控制**：字段隐藏与脱敏只作用于经由网关的响应；能直连 MinIO/Milvus 的应用不受约束。
 - **`presign.url` 对普通用户隐藏**，因此普通用户无法直连大文件，只能读内联（受 `MAX_INLINE_KB` 限制）。
 - **无资源级审计细分**：审计记录 `tool` 与 `target`，不记录被访问的 database —— 加 `database` 列需要迁移。
+- **`neighbors` / `subgraph` 存在跨 workspace 泄漏**：目标节点未加标签约束，当前以 database 级权限为边界，尚未修复。
+- **TLS 不等于客户端认证**：持有 `ca.crt` 的任何人均可连接，仍需通过同意页；双向证书（mTLS）未实现。
 
 ### OAuth 模式下的身份
 

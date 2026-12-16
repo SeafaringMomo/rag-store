@@ -7,24 +7,8 @@ MinIO、Neo4j。workbench 不 import `rag_store`，仅持有 base URL 与 token�
 
 ## 1. 证书
 
-远程 workbench 需要安装的是 `ca.crt`（根证书），不是 `server.crt`。
-
-| 文件 | 内容 | 分发范围 |
-| --- | --- | --- |
-| `ca.crt` | 私有 CA 根证书（公钥） | 每台客户端（workbench、浏览器、curl、TUI） |
-| `server.crt` | 网关服务端证书 | 仅网关 |
-| `ca.key` | 根私钥，可签发任意名字的证书 | 仅网关，权限 0600，不对外分发 |
-
-客户端验证的是服务端证书是否由受信任的 CA 签发。以 `server.crt` 作为信任锚
-在 Python 中失败：
-
-```
-httpx verify=server.crt -> CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate
-httpx verify=ca.crt     -> 200
-```
-
-`curl` 在带 `--cacert` 时会接受自签叶子证书作为锚，因此其结果不能用于判断
-workbench 能否连接。获取根证书：
+网关使用自带 CA 的 TLS（`RAG_STORE_TLS=auto`）时，客户端需信任其根证书。
+将根证书分发到 workbench 服务器：
 
 ```bash
 # 网关机
@@ -203,7 +187,7 @@ Milvus 与 Neo4j 没有 OAuth 层。将其暴露给 workbench 等于绕过网关
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| `CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate` | 信任的是 `server.crt`，或未设置 `SSL_CERT_FILE` | 改用 `ca.crt` 并设置 `SSL_CERT_FILE` |
+| `CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate` | 根证书未配置 | 安装 `ca.crt` 并设置 `SSL_CERT_FILE` |
 | issuer 校验失败 / 无法发现授权服务器 | `RAG_STORE_PUBLIC_URL` 为 `http://` | 改为 `https://` |
 | OAuth 回调 `invalid_request: Redirect URI ... not registered` | 客户端登记的回调与 workbench 发送的不一致 | 用 `rag-store-seed-client` 重新登记 |
 | `403 ... no read access to milvus_database 'apptest_database'` | 未授权，或授权时使用了 `apptest-database` | 以下划线形式授权 |
