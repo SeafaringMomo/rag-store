@@ -24,10 +24,8 @@ rag_store/               Python package (import root)
   gateway/             assembly, OAuth 2.1, users/grants/quotas, private CA, health
   tui/                 operator terminal (separate tool, not in the image)
 docs/API.md            the contract an outside team codes against
-docs/功能说明.md        what the service can do (capability overview)
-docs/TUI功能说明.md     TUI operator manual
-docs/远程访问.md        rag-workbench connecting to the three backends
-docs/TUI远程登录.md      SSH into the gateway host and run the TUI
+docs/TUI功能说明.md     TUI operator manual (install, login, pages, remote use)
+docs/rag-workbench接入方法.md  rag-workbench connecting to the three backends
 tests/                 in-process contract tests (no backends needed)
 Dockerfile             two-stage build, non-root, /data volume (the release artifact)
 pyproject.toml
@@ -35,8 +33,9 @@ pyproject.toml
 ```
 
 The Chinese-named docs are the user-facing ones; `API.md` and `README.md` stay
-maintained in step with the code. `功能说明.md` is the entry point for "what can
-this do", `API.md` for exact payloads.
+maintained in step with the code. `README.md` is the entry point for "what can
+this do" (capabilities, auth, permissions, deployment), `API.md` for exact
+payloads.
 
 ## Commands
 
