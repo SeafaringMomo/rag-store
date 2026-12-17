@@ -29,6 +29,8 @@ rag_store/                 该仓库根目录
   docs/权限说明.md          身份、资源授权、配额与响应层控制
   docs/TUI功能说明.md       运维终端的操作手册
   docs/rag-workbench接入方法.md  rag-workbench 接入 Milvus / MinIO / Neo4j
+  docs/MinIO直连方案.md     大对象上传：预签名、直连与独立项目边界
+  docs/workbench反馈处理.md  workbench 联调 8 个问题的排查与处理
   tests/                   进程内契约测试（不需要 Milvus / MinIO / Neo4j）
   Dockerfile               两阶段构建，非 root，/data 卷
   pyproject.toml

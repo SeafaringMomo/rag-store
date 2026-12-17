@@ -165,19 +165,20 @@ curl -s --cacert $CA -H "Authorization: Bearer $TOKEN" \
 端点。预签名 URL 指向 MinIO 本身（形如 `http://10.63.59.6:9000/...`），
 因此：
 
-- workbench 服务器须能直连 `10.63.59.6:9000`；
+- workbench 服务器须能直连 `10.63.59.6:9000`（已配置为可达地址）；
 - 该链路不经过网关，不受网关的审计、脱敏与配额约束；
 - 预签名 URL 为短时凭据（默认 900 秒），不应缓存。
 
-若不允许 workbench 直连 MinIO，可调大 `RAG_STORE_MAX_INLINE_KB` 以覆盖实际
-文件大小，以网关带宽换取部署简化。
+网络可达性、防火墙规则与最小权限账号的建立步骤见
+[`MinIO直连方案.md`](MinIO直连方案.md)。workbench 账号只具备目标 bucket 内的
+`GetObject` / `PutObject`，不具备列举与删除权限；删除只能经网关执行。
 
 ## 7. 网络与防火墙
 
 | 方向 | 端口 | 是否必需 |
 | --- | --- | --- |
 | workbench → 网关 | `8765/tcp` | 必需 |
-| workbench → MinIO | `9000/tcp` | 仅在使用预签名（大文件）时 |
+| workbench → MinIO | `9000/tcp` | 已开放；预签名上传与下载所需 |
 | 任何客户端 → Milvus / Neo4j | `19530` / `7687` | 不应开放 |
 
 Milvus 与 Neo4j 没有 OAuth 层。将其暴露给 workbench 等于绕过网关的鉴权、
