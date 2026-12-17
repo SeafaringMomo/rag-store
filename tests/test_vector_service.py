@@ -119,3 +119,89 @@ def test_drop_collection_refuses_a_missing_collection(tmp_path) -> None:
         store.drop_collection(client, "typo")
 
     assert client.dropped == []
+
+
+class _SearchingMilvus(FakeMilvus):
+    """Records the `search_params` the store sends."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.search_params: dict = {}
+
+    def search(self, *, collection_name, data, limit, output_fields, filter,
+               search_params, consistency_level):
+        self.search_params = search_params
+        return [[]]
+
+
+def test_radius_is_sent_as_milvus_radius_not_range_filter(tmp_path) -> None:
+    """Milvus asserts `range_filter > radius`.
+
+    For COSINE the reported value is similarity, so the caller's floor is the
+    lower bound (`radius`) and the upper bound (`range_filter`) is 1.0. The
+    reverse order is rejected by Milvus at search time, and a floor passed as
+    `range_filter` alone returns hits *below* it.
+    """
+    store = VectorStore(settings_for(tmp_path))
+    client = _SearchingMilvus()
+
+    store.search(client, collection="docs", query_vectors=[[1.0, 0.0]],
+                 top_k=3, radius=0.8)
+
+    params = client.search_params["params"]
+    assert params == {"radius": 0.8, "range_filter": 1.0}
+    assert client.search_params["metric_type"] == "COSINE"
+
+
+def test_no_radius_keeps_milvus_defaults(tmp_path) -> None:
+    store = VectorStore(settings_for(tmp_path))
+    client = _SearchingMilvus()
+
+    store.search(client, collection="docs", query_vectors=[[1.0, 0.0]], top_k=3)
+
+    assert client.search_params["params"] == {}
+
+
+class _ScoredMilvus(FakeMilvus):
+    """Returns one hit at a known similarity."""
+
+    def __init__(self, similarity: float) -> None:
+        super().__init__([])
+        self.similarity = similarity
+
+    def search(self, *, collection_name, data, limit, output_fields, filter,
+               search_params, consistency_level):
+        class _Hit(dict):
+            pass
+
+        hit = _Hit(id="d1-0", distance=self.similarity,
+                   entity={"doc_id": "d1", "chunk_index": 0, "content": "x",
+                           "doc_name": "a.md", "metadata": {}})
+        return [[hit]]
+
+
+def test_distance_is_the_complement_of_cosine_similarity(tmp_path) -> None:
+    """LightRAG compares distances (smaller is closer); Milvus reports COSINE
+    similarity (larger is closer). Both are returned so a caller written
+    against either convention reads the right number."""
+    store = VectorStore(settings_for(tmp_path))
+
+    chunk = store.search(_ScoredMilvus(0.82), collection="docs",
+                         query_vectors=[[1.0, 0.0]], top_k=1)[0]
+
+    assert chunk["score"] == pytest.approx(0.82)
+    assert chunk["distance"] == pytest.approx(0.18)
+
+
+def test_document_chunks_reports_no_distance(tmp_path) -> None:
+    """A stored read-back was not a similarity search; distance stays null."""
+    from rag_store.vector import contracts
+
+    store = VectorStore(settings_for(tmp_path))
+    client = FakeMilvus([{"id": "d-0", "doc_id": "d", "chunk_index": 0,
+                          "content": "x", "metadata": {}}])
+
+    chunk = contracts.RetrievedChunk.model_validate(
+        store.document_chunks(client, "docs", "d")[0])
+
+    assert chunk.distance is None

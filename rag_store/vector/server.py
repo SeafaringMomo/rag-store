@@ -127,11 +127,12 @@ def build_server(settings: Settings | None = None,
         """Retrieve the top-k chunks most similar to `query_vector`.
 
         `query_vector` is a little-endian float32 array, base64 encoded. Returns a
-        chunk list with chunk_id, document_id, content, title, url, page and score.
+        chunk list with chunk_id, document_id, content, title, url, page, score
+        and distance (`1 - score`, so a smaller value is closer).
         """
         try:
             name = validation.collection_name(collection)
-            distance = validation.bounded_top_k(top_k)
+            distance = validation.bounded_top_k(top_k, maximum=settings.max_top_k)
             vector = validation.decode_query_vector(query_vector, encoding)
             client = store.client(timeout=15)
             chunks = store.search(client, collection=name, query_vectors=[vector],

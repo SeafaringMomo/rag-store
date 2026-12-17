@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class GraphHealth(BaseModel):
@@ -112,7 +112,34 @@ class GraphSearchResult(BaseModel):
     hits: list[GraphSearchHit] = Field(default_factory=list)
 
 
-class NodeUpsert(BaseModel):
+class _PassthroughExtra(BaseModel):
+    """Fold unknown keys into `extra` instead of dropping them.
+
+    This module's contract is that anything beyond the LightRAG-defined
+    properties survives a round trip through `extra`. Pydantic's default drops
+    unknown keys silently, so a writer's `confidence` vanished while the
+    response said the write succeeded. Folding here keeps the documented
+    promise without a per-call schema.
+    """
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fold_unknown(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        known = set(cls.model_fields)
+        extra = data.get("extra")
+        merged = dict(extra) if isinstance(extra, dict) else {}
+        for key, value in data.items():
+            if key not in known:
+                merged[key] = value
+        folded = {k: v for k, v in data.items() if k in known}
+        if merged:
+            folded["extra"] = merged
+        return folded
+
+
+class NodeUpsert(_PassthroughExtra):
     entity_id: str
     entity_type: str = ""
     description: str = ""
@@ -121,7 +148,7 @@ class NodeUpsert(BaseModel):
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
-class EdgeUpsert(BaseModel):
+class EdgeUpsert(_PassthroughExtra):
     source: str
     target: str
     description: str = ""

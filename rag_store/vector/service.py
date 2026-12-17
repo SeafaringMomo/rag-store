@@ -385,11 +385,21 @@ class VectorStore:
     # ------------------------------------------------------------ read
     def search(self, client: MilvusClient, *, collection: str,
                query_vectors: Sequence[Sequence[float]], top_k: int,
-               filter: str | None = None) -> list[dict]:
+               filter: str | None = None, radius: float | None = None) -> list[dict]:
         if not client.has_collection(collection):
             return []
         present = set(self.fields(client, collection))
         output_fields = [f for f in SEARCH_OUTPUT_FIELDS if f in present]
+        # Milvus range search takes two bounds and asserts `range_filter >
+        # radius`. With COSINE, the reported value is similarity (higher is more
+        # similar), so the caller's floor is `radius` — the *lower* bound — and
+        # `range_filter` is the upper bound, which for cosine similarity is 1.0.
+        # Swapping them keeps hits *below* the floor and Milvus rejects the
+        # combination outright when the floor exceeds 1.0.
+        params: dict[str, float] = {}
+        if radius is not None:
+            params["radius"] = float(radius)
+            params["range_filter"] = 1.0
         # Strong consistency: each tool call opens its own Milvus connection, and
         # a Bounded read from a fresh connection uses a timestamp taken before the
         # previous call's unflushed write, so a chunk written a moment ago would be
@@ -398,7 +408,7 @@ class VectorStore:
         results = client.search(
             collection_name=collection, data=[list(v) for v in query_vectors],
             limit=top_k, output_fields=output_fields, filter=filter or "",
-            search_params={"metric_type": "COSINE", "params": {}},
+            search_params={"metric_type": "COSINE", "params": params},
             consistency_level="Strong")
         chunks: list[dict] = []
         for hits in results:
@@ -409,6 +419,7 @@ class VectorStore:
                 if not isinstance(metadata, dict):
                     metadata = {}
                 chunk_index = int(entity.get("chunk_index") or metadata.get("chunk_index") or 0)
+                score = float(hit.get("distance") or 0.0)
                 chunks.append({
                     "chunk_id": str(hit.get("id") or f"{document_id}-{chunk_index}"),
                     "document_id": document_id,
@@ -417,7 +428,11 @@ class VectorStore:
                     "url": entity.get("url") or None,
                     "page": entity.get("page"),
                     "chunk_index": chunk_index,
-                    "score": float(hit.get("distance") or 0.0),
+                    # Milvus reports COSINE as similarity: larger is closer.
+                    # `score` keeps that; `distance` is its complement so a
+                    # caller written against LightRAG can compare either way.
+                    "score": score,
+                    "distance": 1.0 - score,
                     "metadata": {
                         "doc_name": str(entity.get("doc_name") or ""),
                         "section": metadata.get("section"),

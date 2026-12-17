@@ -37,7 +37,12 @@ class RetrievedChunk(BaseModel):
     url: str | None = Field(default=None, description="Origin of the document, e.g. a MinIO URI")
     page: int | None = Field(default=None, description="1-based page number when known")
     chunk_index: int = 0
-    score: float = 0.0
+    score: float = Field(
+        default=0.0, description="COSINE similarity; larger is closer")
+    distance: float | None = Field(
+        default=None,
+        description="LightRAG-style distance, `1 - score`; smaller is closer. "
+                    "Null when the hit did not come from a similarity search")
     metadata: ChunkMetadata = Field(default_factory=ChunkMetadata)
 
 
@@ -45,6 +50,8 @@ class SearchQuery(BaseModel):
     collection: str
     top_k: int
     filter: str | None = None
+    radius: float | None = Field(
+        default=None, description="Minimum COSINE similarity the caller asked for")
 
 
 class DocumentChunks(BaseModel):

@@ -103,6 +103,10 @@ class Settings:
     refresh_token_ttl: int = _int("RAG_STORE_REFRESH_TTL", 30 * 24 * 3600)
     max_body_bytes: int = _int("RAG_STORE_MAX_BODY_MB", 8) * 1024 * 1024
     max_inline_object_bytes: int = _int("RAG_STORE_MAX_INLINE_KB", 1024) * 1024
+    # Retrieval width. LightRAG's TOP_K defaults to 40 and callers raise it via
+    # chunk_top_k; a fixed 50 rejected those with a 422. Configurable so a
+    # deployment can widen it without a code change.
+    max_top_k: int = _int("RAG_STORE_MAX_TOP_K", 200)
     presign_ttl: int = _int("RAG_STORE_PRESIGN_TTL", 900)
     service_version: str = _env("RAG_STORE_SERVICE_VERSION", "0.2.0")
     # REST is the primary protocol and is on by default. MCP is a thin adapter

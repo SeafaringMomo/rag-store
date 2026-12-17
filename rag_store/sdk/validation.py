@@ -119,7 +119,14 @@ def object_prefix(value: str) -> str:
     return prefix
 
 
-def bounded_top_k(value: int, maximum: int = 50) -> int:
+#: Upper bound for `top_k`. 200 covers LightRAG's `TOP_K=40`/`chunk_top_k` and
+#: leaves room for callers that raise it; the old 50 rejected anything above the
+#: default with a bare 422 and no way to configure it. The gate is a setting so
+#: a deployment can raise it (RAG_STORE_MAX_TOP_K) without a code change.
+DEFAULT_MAX_TOP_K = 200
+
+
+def bounded_top_k(value: int, maximum: int = DEFAULT_MAX_TOP_K) -> int:
     if value < 1 or value > maximum:
         raise ValidationFailure(f"top_k must be between 1 and {maximum}")
     return value

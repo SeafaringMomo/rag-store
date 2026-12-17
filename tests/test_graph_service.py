@@ -62,6 +62,24 @@ class FakeSession:
         return False
 
 
+class _Rel:
+    """A relationship as `list_edges` reads it: dict-able, with start/end nodes."""
+
+    def __init__(self, start: dict, end: dict, props: dict):
+        self._props = props
+        self.start_node = start
+        self.end_node = end
+
+    def __iter__(self):
+        return iter(self._props.items())
+
+    def keys(self):
+        return self._props.keys()
+
+    def __getitem__(self, key):
+        return self._props[key]
+
+
 class FakeDriver:
     def __init__(self):
         self.log: list[tuple[str, dict]] = []
@@ -135,13 +153,13 @@ def test_list_nodes_cursor_uses_an_index_friendly_bound(graph) -> None:
 
 
 def test_edge_cursor_resumes_at_the_pair_not_the_source(graph) -> None:
-    """Ordering is on (source, target): resuming at the source alone would
-    repeat every edge after the first one of that source."""
+    """Ordering is on the canonical `(lo, hi)` pair: resuming at the source
+    alone would repeat every edge after the first one of that source."""
     store, driver = graph
     store.list_edges(limit=5, cursor="A\x1fB")
     query, params = driver.log[-1]
-    assert "a.entity_id > $after_source" in query
-    assert "b.entity_id > $after_target" in query
+    assert "lo.entity_id > $after_source" in query
+    assert "hi.entity_id > $after_target" in query
     assert params["after_source"] == "A"
     assert params["after_target"] == "B"
 
@@ -175,7 +193,23 @@ def test_upsert_edges_does_not_create_missing_endpoints(graph) -> None:
     store.upsert_edges([{"source": "a", "target": "b"}])
     query, _ = driver.log[-1]
     assert "MATCH (a:" in query and "MATCH (b:" in query
-    assert "MERGE (a)-[r:DIRECTED]->(b)" in query
+    assert "MERGE (a)-[r:DIRECTED]-" in query
+
+
+def test_upsert_edges_is_undirected_and_idempotent(graph) -> None:
+    """LightRAG's contract is undirected: A->B and B->A are one relationship.
+
+    The merge sorts the pair (`lo`/`hi`) and merges an undirected pattern, so
+    whichever end a writer names matches the same relationship. The writer's
+    direction survives on the relationship as `source`/`target`.
+    """
+    store, driver = graph
+    store.upsert_edges([{"source": "b", "target": "a"}])
+    query, _ = driver.log[-1]
+    assert "MERGE (a)-[r:DIRECTED]-(b)" in query, query
+    assert "MERGE (a)-[r:DIRECTED]->(b)" not in query, query
+    assert "THEN row.src ELSE row.tgt" in query  # canonical ordering
+    assert "r.source = row.src" in query and "r.target = row.tgt" in query
 
 
 def test_delete_node_detaches_so_no_dangling_edges_remain(graph) -> None:
@@ -204,3 +238,65 @@ def test_health_reports_connected_with_counts(graph) -> None:
     assert payload["status"] == "connected"
     assert payload["node_count"] == 4
     assert payload["edge_count"] == 7
+
+
+# ------------------------------------------------- workbench report: undirected
+def test_reads_use_the_undirected_pattern(graph) -> None:
+    """Edges are stored undirected (LightRAG's contract), so every read must
+    match them from either end. `a <> b` stops the undirected pattern from
+    returning the same relationship twice."""
+    store, driver = graph
+    for call in (lambda: store.list_edges(), lambda: store.neighbors("a"),
+                 lambda: store.delete_edge("a", "b")):
+        start = len(driver.log)
+        call()
+        (query, _params), = driver.log[start:]
+        assert "-[r:DIRECTED]-" in query, query
+        assert "-[r:DIRECTED]->" not in query, query
+
+    store.list_edges()
+    start = len(driver.log) - 1
+    (list_query, _params), = driver.log[start:]
+    assert "a <> b" in list_query, list_query
+
+
+def test_unknown_edge_properties_survive_in_extra() -> None:
+    """Reported bug: `confidence` was dropped because pydantic ignored extras.
+
+    The module's contract says unknown properties round-trip through `extra`;
+    the contract models fold them in rather than discarding them.
+    """
+    from rag_store.graph.contracts import EdgeUpsert, NodeUpsert
+
+    edge = EdgeUpsert.model_validate({"source": "a", "target": "b",
+                                      "confidence": 0.9})
+    node = NodeUpsert.model_validate({"entity_id": "a", "confidence": 0.8,
+                                      "extra": {"kept": 1}})
+
+    assert edge.extra == {"confidence": 0.9}
+    assert node.extra == {"kept": 1, "confidence": 0.8}
+
+
+def test_list_edges_collapses_the_undirected_mirror_row(graph) -> None:
+    """An undirected match yields one row per orientation; the query folds to
+    the canonical pair and `WITH DISTINCT r` so an edge is listed once."""
+    store, driver = graph
+    store.list_edges()
+    query, _ = driver.log[-1]
+    assert "WITH DISTINCT r" in query
+    assert "lo.entity_id" in query and "hi.entity_id" in query
+
+
+def test_edge_direction_props_do_not_leak_into_extra(graph) -> None:
+    """`source`/`target` are reported as direction, not as caller properties."""
+    store, driver = graph
+    driver.session_obj._rows = [{
+        "source": "a", "target": "b", "lo": "a", "hi": "b",
+        "r": _Rel({"entity_id": "a"}, {"entity_id": "b"},
+                  {"source": "a", "target": "b", "weight": 1.0})}]
+
+    payload = store.list_edges()
+    edge = payload["edges"][0]
+
+    assert edge["source"] == "a" and edge["target"] == "b"
+    assert edge["extra"] == {}

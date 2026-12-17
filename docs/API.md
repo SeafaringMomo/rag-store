@@ -293,6 +293,10 @@ POST /v1/vector/collections
   "loaded": true, "dimension": 1024 }
 ```
 
+集合的字段由服务固定（见上方 `fields`），不支持调用方自定义列。请求里带
+`fields` 等未定义参数会被 `422` 拒绝，并在 `message` 中点名该字段，而不是
+静默忽略——静默忽略会让调用方以为字段已写入。
+
 描述：
 
 ```json
@@ -345,6 +349,11 @@ PUT /v1/vector/collections/{collection}/documents/{document_id}/chunks   # rag:w
 | `title` / `url` / `doc_name` | 否 | 文档级元数据 |
 | `replace` | 否 | `true` 时删掉同一文档多出的旧片段 |
 
+以上是全部可写字段。片段的列由服务固定，写入时不能附加自定义列（例如
+`entity_name`）：这类字段会被 `422` 拒绝并在 `message` 中点名，而不是被静默
+丢弃后仍返回 `200`。需要保存与片段无关的自定义数据时，写入对象存储中的 JSON
+对象，不要放进向量集合。
+
 ```json
 { "collection": "docs", "document_id": "d1", "written": 2,
   "replace": false, "dimension": 1024 }
@@ -361,7 +370,7 @@ POST /v1/vector/chunks/search      # rag:read
 
 ```json
 { "collection": "docs", "query_vector": "<base64 float32>",
-  "top_k": 5, "filter": "doc_id == \"d1\"" }
+  "top_k": 5, "filter": "doc_id == \"d1\"", "radius": 0.7 }
 ```
 
 ```json
@@ -370,17 +379,24 @@ POST /v1/vector/chunks/search      # rag:read
     "chunk_id": "d1-0", "document_id": "d1",
     "content": "第一段……", "title": "年度报告",
     "url": "minio://documents/reports/2025.pdf",
-    "page": 0, "chunk_index": 0, "score": 0.91,
+    "page": 0, "chunk_index": 0, "score": 0.91, "distance": 0.09,
     "metadata": { "doc_name": "2025.pdf", "section": "概览",
                   "chunk_index": 0, "embedding_model": "bge-m3",
                   "collection": "docs", "extra": {} }
   }],
   "total": 1,
-  "query": { "collection": "docs", "top_k": 5, "filter": null }
+  "query": { "collection": "docs", "top_k": 5, "filter": null, "radius": null }
 }
 ```
 
-- `top_k`：1–50，默认 5；`score` 为余弦相似度。
+- `top_k`：默认 5，上限是配置项 `RAG_STORE_MAX_TOP_K`（默认 200）。超限返回
+  `422`，`message` 给出当前上限，例如 `top_k must be between 1 and 200`。
+- `radius`：可选的余弦相似度下限（0–1），低于它的命中被丢弃；对应 Milvus 的
+  `radius`/`range_filter` 区间检索。省略则不做区间过滤。
+- `score` 为余弦相似度，越大越相似；`distance` 为其补数 `1 - score`，越小越
+  接近，供按 LightRAG 约定比较的调用方使用。两者同时返回，语义方向各自固定。
+- `chunks_list` 的读回不是相似度检索，其 `distance` 为 `null`。
+- 请求里出现未定义参数（例如 `output_fields`）返回 `422` 并点名该字段。
 - `page` / `section` 解析不到时为 `null`，不报错。
 - `filter` 是 Milvus 布尔表达式，**只用于过滤，不承担鉴权**。
 
@@ -527,7 +543,12 @@ DELETE /v1/objects?prefix=conversions/d1/&limit=1000
 图模型沿用 LightRAG 的 schema，网关不引入第二套：节点以 `entity_id` 为唯一键、
 带 workspace 标签；关系类型固定为 `:DIRECTED`，属性为 `description` /
 `keywords` / `weight` / `source_id`。节点和边上的其它属性原样保留在 `extra`，
-读写不丢字段。
+读写不丢字段（包括不在上述清单中的属性，例如 `confidence`）。
+
+边是**无向**的，与 LightRAG 的 `BaseGraphStorage` 一致：`A → B` 与 `B → A`
+是同一条关系，重复写入只会更新属性而不会产生第二条。写入时给出的方向会记录
+在该关系上，读取时按写入方向返回 `source` / `target`；不带方向的历史边按
+规范顺序返回。因此删除边时给出任意一端即可。
 
 | 方法 | 路径 | scope | 说明 |
 | --- | --- | --- | --- |
@@ -539,7 +560,8 @@ DELETE /v1/objects?prefix=conversions/d1/&limit=1000
 | `GET` | `/v1/graph/nodes/{entity_id}/neighbors` | `rag:read` | 邻接关系及方向 |
 | `GET` | `/v1/graph/nodes/{entity_id}/subgraph` | `rag:read` | N 跳子图 |
 | `GET` | `/v1/graph/edges?cursor=&limit=` | `rag:read` | 关系分页 |
-| `POST` | `/v1/graph/edges` | `rag:write` | 批量 merge 关系 |
+| `POST` | `/v1/graph/edges` | `rag:write` | 批量 merge 关系（无向） |
+| `DELETE` | `/v1/graph/edges?source=&target=` | `rag:write` | 删除一条关系，任意一端命名均可 |
 | `GET` | `/v1/graph/search?q=&limit=` | `rag:read` | `entity_id` / `description` 子串匹配 |
 
 写入节点（幂等 merge）：
@@ -564,6 +586,16 @@ POST /v1/graph/edges
 { "edges": [ { "source": "阿里巴巴", "target": "杭州",
                "description": "总部位于", "keywords": "总部,所在地",
                "weight": 1.0, "source_id": "d1-0" } ] }
+```
+
+删除关系（两端用查询参数，因为 `entity_id` 可能包含 `/`，路径段无法无歧义地承载）：
+
+```
+DELETE /v1/graph/edges?source=杭州&target=阿里巴巴
+```
+
+```json
+{ "workspace": "base", "removed": 1 }
 ```
 
 读取单个实体：
@@ -602,7 +634,30 @@ POST /v1/graph/edges
   留空即 LightRAG 的默认 `base`。**必须与查询端一致**，否则网关读写的是一张
   应用永远看不到的图。
 
-### 5.8 审计（`rag:admin`）
+### 5.8 自身身份（`rag:read`）
+
+```
+GET /v1/me      # rag:read
+```
+
+返回调用者的 subject、client_id、scope、角色和已授予的资源，供客户端自查
+"为什么这个请求被拒绝"，而不需要 `rag:admin` 去列举全部用户：
+
+```json
+{ "subject": "workbench", "client_id": "workbench",
+  "scopes": ["rag:read", "rag:write"], "role": "member", "enabled": true,
+  "grants": [ { "resource": "milvus_database", "name": "apptest_database",
+                "write": true },
+              { "resource": "neo4j_database", "name": "neo4j", "write": true },
+              { "resource": "bucket", "name": "documents", "write": true } ] }
+```
+
+- `role` 为 `admin` 或 `member`；`rag:admin` 的 token 不会改变 `role`，两者
+  是独立的一层。
+- `enabled=false` 表示 subject 存在但已被停用，此时的请求会在授权阶段被拒绝。
+- 只返回调用者自己的授权，看不到其它账户。
+
+### 5.9 审计（`rag:admin`）
 
 ```
 GET /v1/audit?limit=100&status=&tool=&server=&since=   # rag:admin
@@ -631,7 +686,7 @@ GET /v1/audit?limit=100&status=&tool=&server=&since=   # rag:admin
 
 ---
 
-### 5.9 用户与授权（`rag:admin`）
+### 5.10 用户与授权（`rag:admin`）
 
 权限模型（三层结构、资源类型、缺省资源、配额默认值与响应层控制）见
 [`权限说明.md`](权限说明.md)。本节仅列出接口与请求/响应模型。
@@ -694,7 +749,7 @@ PUT /v1/users/workbench/quota
 
 ---
 
-### 5.10 OAuth 客户端预置（`rag:admin`，仅 oauth）
+### 5.11 OAuth 客户端预置（`rag:admin`，仅 oauth）
 
 动态注册保持关闭（开放注册等于让任何进程都能申请凭据）。管理员显式登记客户端：
 
@@ -827,7 +882,7 @@ pydantic 定义。
 | `GET /v1/graph/edges` | `graph_edges_list` |
 | `POST /v1/graph/edges` | `graph_edges_upsert` |
 | `GET /v1/graph/search` | `graph_search` |
-| （无 REST 路由） | `graph_edge_delete` |
+| `DELETE /v1/graph/edges` | `graph_edge_delete` |
 
 REST 是完整的，MCP 是它的适配层。`tests/test_mcp_rest.py::
 test_api_document_lists_every_route` 保证新增路由必须同步写进本文档。
@@ -861,4 +916,5 @@ test_api_document_lists_every_route` 保证新增路由必须同步写进本文�
 | 身份、资源授权、配额、字段隐藏与脱敏、已知限制 | [`权限说明.md`](权限说明.md) |
 | 运维终端 | [`TUI功能说明.md`](TUI功能说明.md) |
 | rag-workbench 接入 | [`rag-workbench接入方法.md`](rag-workbench接入方法.md) |
+| 大对象上传、预签名与直连 MinIO | [`MinIO直连方案.md`](MinIO直连方案.md) |
 | 项目结构、功能与使用方法 | [`../README.md`](../README.md) |

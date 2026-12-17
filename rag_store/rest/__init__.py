@@ -26,7 +26,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -54,21 +54,41 @@ SERVER_GRAPH = "graph"
 
 
 # ------------------------------------------------------------------ requests
-class CollectionCreate(BaseModel):
+class StrictRequest(BaseModel):
+    """A request body that rejects unknown fields instead of ignoring them.
+
+    `extra="forbid"` is the difference between "your parameter was wrong" and
+    "your parameter silently disappeared": with pydantic's default `ignore`, a
+    write carrying `entity_name` returned 200 and stored nothing the caller
+    asked for, and a search carrying `radius` returned results that ignored it.
+    Both are unactionable from the client side, so the request is refused with
+    a `422` naming the field.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class CollectionCreate(StrictRequest):
     collection: str = Field(description="Collection name; letters, digits, underscore")
     dimension: int = Field(description="Embedding dimension; must match the vectors")
 
 
-class ChunksSearchRequest(BaseModel):
+class ChunksSearchRequest(StrictRequest):
     collection: str
     query_vector: str = Field(
         description="Base64 little-endian float32, one embedding of the query text")
-    top_k: int = Field(default=5, ge=1, le=50)
+    top_k: int = Field(default=5, ge=1,
+                       description="Number of hits; the ceiling is "
+                                   "RAG_STORE_MAX_TOP_K (default 200)")
     filter: str | None = Field(
         default=None, description="Milvus boolean expression, e.g. doc_id == \"abc\"")
+    radius: float | None = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Minimum COSINE similarity to keep a hit; LightRAG's "
+                    "`vector_search(..., radius=...)` maps here")
 
 
-class ChunksWriteRequest(BaseModel):
+class ChunksWriteRequest(StrictRequest):
     collection: str = Field(description="Must equal the collection in the path")
     chunks: list[str] = Field(min_length=1)
     vectors: list[str] = Field(min_length=1, description="One base64 float32 blob per chunk")
@@ -85,31 +105,31 @@ class ChunksWriteRequest(BaseModel):
     replace: bool = False
 
 
-class ObjectPutRequest(BaseModel):
+class ObjectPutRequest(StrictRequest):
     data: str = Field(description="Base64 body")
     content_type: str = "application/octet-stream"
 
 
-class PresignRequest(BaseModel):
+class PresignRequest(StrictRequest):
     method: Literal["GET", "PUT"] = "GET"
     expires_in: int | None = None
 
 
-class BucketCreate(BaseModel):
+class BucketCreate(StrictRequest):
     bucket: str | None = Field(default=None, description="Defaults to MINIO_BUCKET")
 
 
-class BackfillRequest(BaseModel):
+class BackfillRequest(StrictRequest):
     document_id: str
     items: list[dict] = Field(min_length=1,
                               description="One {chunk_id, title?, url?, page?, section?}")
 
 
-class GraphNodesWrite(BaseModel):
+class GraphNodesWrite(StrictRequest):
     nodes: list[dict] = Field(min_length=1)
 
 
-class GraphEdgesWrite(BaseModel):
+class GraphEdgesWrite(StrictRequest):
     edges: list[dict] = Field(min_length=1)
 
 
@@ -132,7 +152,7 @@ class AuditEntry(BaseModel):
     error: str = ""
 
 
-class UserCreate(BaseModel):
+class UserCreate(StrictRequest):
     subject: str = Field(min_length=1, max_length=128)
     role: Literal["admin", "member"] = "member"
     display_name: str = ""
@@ -152,7 +172,30 @@ class UserPage(BaseModel):
     users: list[UserOut] = Field(default_factory=list)
 
 
-class GrantPut(BaseModel):
+class GrantOut(BaseModel):
+    resource: str
+    name: str
+    write: bool = False
+
+
+class CallerIdentity(BaseModel):
+    """Who the caller is and what it may reach.
+
+    Readable with `rag:read`, unlike `/v1/users` which needs `rag:admin`: a
+    client that cannot list every user still has to find out *why* a request
+    was refused, and "ask your administrator" is not an answer a program can
+    act on.
+    """
+
+    subject: str = ""
+    client_id: str = ""
+    scopes: list[str] = Field(default_factory=list)
+    role: str
+    enabled: bool = True
+    grants: list[GrantOut] = Field(default_factory=list)
+
+
+class GrantPut(StrictRequest):
     resource: Literal["milvus_database", "neo4j_database", "bucket"]
     name: str = Field(min_length=1, max_length=255)
     write: bool = False
@@ -170,7 +213,7 @@ class GrantPage(BaseModel):
     grants: list[GrantOut] = Field(default_factory=list)
 
 
-class QuotaPut(BaseModel):
+class QuotaPut(StrictRequest):
     window_secs: int = Field(default=3600, ge=1, le=31_536_000)
     max_calls: int = Field(default=200, ge=0, le=1_000_000)
 
@@ -183,7 +226,7 @@ class QuotaOut(BaseModel):
     used: int = 0
 
 
-class ClientCreate(BaseModel):
+class ClientCreate(StrictRequest):
     """An OAuth client an administrator seeds. Dynamic registration stays off."""
 
     client_id: str = Field(min_length=1, max_length=128)
@@ -514,9 +557,23 @@ async def _body(request: Request, model: type[BaseModel]) -> BaseModel:
         raise RestError(400, "invalid_request", f"body is not valid JSON: {exc}") from exc
     try:
         return model.model_validate(raw)
-    except Exception as exc:
+    except ValidationError as exc:
         # Field names and reasons only: the rejected values are the caller's data
         # and may be document text.
+        unknown = [str(err.get("loc", ("",))[0]) for err in exc.errors()
+                   if err.get("type") == "extra_forbidden"]
+        if unknown:
+            # Name it explicitly. "validation failed" sent callers hunting for a
+            # type error when the real problem was a field the API does not
+            # accept; saying so is the whole point of `extra="forbid"`.
+            raise RestError(
+                422, "invalid_request",
+                f"unknown field(s): {', '.join(unknown)}. The API rejects "
+                "fields it does not define instead of silently ignoring them.",
+                detail=str(exc)[:2000]) from exc
+        raise RestError(422, "invalid_request", "request body failed validation",
+                        detail=str(exc)[:2000]) from exc
+    except Exception as exc:
         raise RestError(422, "invalid_request", "request body failed validation",
                         detail=str(exc)[:2000]) from exc
 
@@ -667,14 +724,16 @@ def routes(settings: Settings | None = None) -> list[Route]:
         async def search(request, c, caller) -> Response:
             body: ChunksSearchRequest = await _body(request, ChunksSearchRequest)
             name = validation.collection_name(body.collection)
-            distance = validation.bounded_top_k(body.top_k)
+            distance = validation.bounded_top_k(body.top_k,
+                                                maximum=c.settings.max_top_k)
             vector = validation.decode_query_vector(body.query_vector)
             client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=15)
             chunks = c.vector.search(client, collection=name, query_vectors=[vector],
-                                     top_k=distance, filter=body.filter)
+                                     top_k=distance, filter=body.filter,
+                                     radius=body.radius)
             payload = {"chunks": chunks, "total": len(chunks),
                        "query": {"collection": name, "top_k": distance,
-                                 "filter": body.filter}}
+                                 "filter": body.filter, "radius": body.radius}}
             return _json(vector_contracts.SearchResult.model_validate(payload))
 
         async def list_chunks(request, c, caller) -> Response:
@@ -938,6 +997,18 @@ def routes(settings: Settings | None = None) -> list[Route]:
             return _json(graph_contracts.GraphWriteResult(
                 workspace=c.settings.graph_workspace, edges_written=written))
 
+        async def edge_delete(request, c, caller) -> Response:
+            # Undirected now, so the pair names one relationship from either
+            # end. Query parameters rather than a path: an entity_id may contain
+            # '/', which a path segment cannot carry unambiguously.
+            source = validation.entity_id(request.query_params.get("source", ""))
+            target = validation.entity_id(request.query_params.get("target", ""))
+            removed = c.graph.delete_edge(
+                source, target,
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+            return _json(graph_contracts.GraphDeleteResult(
+                workspace=c.settings.graph_workspace, removed=removed))
+
         async def node_delete(request, c, caller) -> Response:
             entity_id = validation.entity_id(request.path_params["entity_id"])
             removed = c.graph.delete_node(entity_id, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
@@ -963,6 +1034,8 @@ def routes(settings: Settings | None = None) -> list[Route]:
                    "graph_edges_list", edges_list, resource=RESOURCE_NEO4J_DB),
             _route("/graph/edges", ["POST"], SCOPE_WRITE, SERVER_GRAPH,
                    "graph_edges_upsert", edges_upsert, resource=RESOURCE_NEO4J_DB),
+            _route("/graph/edges", ["DELETE"], SCOPE_WRITE, SERVER_GRAPH,
+                   "graph_edge_delete", edge_delete, resource=RESOURCE_NEO4J_DB),
             _route("/graph/search", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "graph_search", search, resource=RESOURCE_NEO4J_DB),
         ]
@@ -979,7 +1052,20 @@ def routes(settings: Settings | None = None) -> list[Route]:
             return _json(AuditPage.model_validate(
                 {"count": len(entries), "entries": entries}))
 
+        async def me(request, c, caller) -> Response:
+            role = _role_of(c, caller)
+            user = (c.access.get_user(caller.subject)
+                    if c.access is not None and caller.subject else None)
+            grants = ([GrantOut(resource=g.resource, name=g.name, write=g.write)
+                       for g in c.access.grants(caller.subject)]
+                      if c.access is not None and caller.subject else [])
+            return _json(CallerIdentity(
+                subject=caller.subject, client_id=caller.client_id,
+                scopes=sorted(caller.scopes), role=role,
+                enabled=user is None or user.enabled, grants=grants))
+
         return [
+            _route("/me", ["GET"], SCOPE_READ, "gateway", "identity_get", me),
             # `rag:admin`, not `rag:read`: the trail carries every caller's
             # identity, which is more than a reader has any business seeing.
             _route("/audit", ["GET"], SCOPE_ADMIN, "gateway", "audit_list",
@@ -1208,7 +1294,7 @@ def openapi(settings: Settings | None = None) -> dict:
     models = [CollectionCreate, ChunksSearchRequest, ChunksWriteRequest,
               ObjectPutRequest, PresignRequest, BucketCreate, BackfillRequest,
               GraphNodesWrite, GraphEdgesWrite, RestHealth, ErrorBody,
-              AuditPage,
+              AuditPage, CallerIdentity,
               vector_contracts.CollectionList, vector_contracts.CollectionInfo,
               vector_contracts.EnsureCollectionResult, vector_contracts.SearchResult,
               vector_contracts.DocumentChunks, vector_contracts.UpsertResult,
@@ -1371,10 +1457,21 @@ def openapi(settings: Settings | None = None) -> dict:
                         {"name": "limit", "in": "query",
                          "schema": {"type": "integer", "default": 100}}],
                     "responses": {"200": ok(graph_contracts.GraphEdgeList), **errors}},
-            "post": {"operationId": "graph_edges_upsert", "summary": "Merge relations",
+            "post": {"operationId": "graph_edges_upsert",
+                     "summary": "Merge relations (undirected)",
                      "security": [{"bearer": []}], "requestBody": body(GraphEdgesWrite),
                      "responses": {"200": ok(graph_contracts.GraphWriteResult),
-                                   **errors}}},
+                                   **errors}},
+            "delete": {"operationId": "graph_edge_delete",
+                       "summary": "Delete one relation; either end names it",
+                       "security": [{"bearer": []}],
+                       "parameters": [
+                           {"name": "source", "in": "query", "required": True,
+                            "schema": {"type": "string"}},
+                           {"name": "target", "in": "query", "required": True,
+                            "schema": {"type": "string"}}],
+                       "responses": {"200": ok(graph_contracts.GraphDeleteResult),
+                                     **errors}}},
         "/v1/graph/search": {
             "get": {"operationId": "graph_search",
                     "summary": "Entities whose id or description contains q",
@@ -1386,6 +1483,11 @@ def openapi(settings: Settings | None = None) -> dict:
                          "schema": {"type": "integer", "default": 20}}],
                     "responses": {"200": ok(graph_contracts.GraphSearchResult),
                                   **errors}}},
+        "/v1/me": {
+            "get": {"operationId": "identity_get",
+                    "summary": "The caller's own identity, scopes and grants",
+                    "security": [{"bearer": []}],
+                    "responses": {"200": ok(CallerIdentity), **errors}}},
         "/v1/audit": {
             "get": {"operationId": "audit_list",
                     "summary": "Audited calls, newest first (requires rag:admin)",

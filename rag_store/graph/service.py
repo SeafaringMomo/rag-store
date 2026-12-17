@@ -97,7 +97,7 @@ class GraphStore:
             with self._session(database) as session:
                 record = session.run(
                     f"MATCH (n:`{label}`) WITH count(n) AS nodes "
-                    f"MATCH ()-[r:DIRECTED]->() RETURN nodes, count(r) AS edges"
+                    f"MATCH ()-[r:DIRECTED]-() RETURN nodes, count(DISTINCT r) AS edges"
                 ).single()
                 nodes = int(record["nodes"]) if record else 0
                 edges = int(record["edges"]) if record else 0
@@ -123,8 +123,14 @@ class GraphStore:
 
     def _edge_payload(self, rel) -> dict:
         props = dict(rel)
-        payload = {"source": dict(rel.start_node).get("entity_id", ""),
-                   "target": dict(rel.end_node).get("entity_id", ""),
+        # Edges are undirected, so the relationship's physical start/end is not
+        # meaningful. The writer's direction, when it gave one, is stored as
+        # `source`/`target` props; fall back to the physical ends for edges
+        # written before that was recorded.
+        payload = {"source": props.pop("source", None)
+                   or dict(rel.start_node).get("entity_id", ""),
+                   "target": props.pop("target", None)
+                   or dict(rel.end_node).get("entity_id", ""),
                    "extra": {}}
         for key in EDGE_KNOWN:
             payload[key] = props.pop(key, 0.0 if key == "weight" else "")
@@ -182,17 +188,31 @@ class GraphStore:
         """
         label = self.label
         params: dict[str, Any] = {"limit": limit + 1}
+        # Edges are undirected (LightRAG's contract), so the pattern is too. An
+        # undirected match yields every relationship twice — once per
+        # orientation — so the endpoints are folded to a canonical `(lo, hi)`
+        # pair and `WITH DISTINCT r` collapses the mirror row. `a <> b` drops
+        # self-loops, which LightRAG does not write.
+        #
+        # Ordering and the cursor are on the canonical pair, not on the stored
+        # direction: the cursor must resume on a total order, and the stored
+        # direction is presentation only.
+        after = ""
         if cursor and "\x1f" in cursor:
             after_source, after_target = cursor.split("\x1f", 1)
-            where = ("WHERE a.entity_id > $after_source "
-                     "OR (a.entity_id = $after_source AND b.entity_id > $after_target) ")
+            after = ("WHERE lo.entity_id > $after_source "
+                     "OR (lo.entity_id = $after_source AND hi.entity_id > $after_target) ")
             params["after_source"] = after_source
             params["after_target"] = after_target
-        else:
-            where = ""
-        query = (f"MATCH (a:`{label}`)-[r:DIRECTED]->(b:`{label}`) "
-                 f"{where}RETURN a.entity_id AS source, b.entity_id AS target, r "
-                 f"ORDER BY source, target LIMIT $limit")
+        query = (f"MATCH (a:`{label}`)-[r:DIRECTED]-(b:`{label}`) WHERE a <> b "
+                 f"WITH DISTINCT r, "
+                 f"  CASE WHEN a.entity_id <= b.entity_id THEN a ELSE b END AS lo, "
+                 f"  CASE WHEN a.entity_id <= b.entity_id THEN b ELSE a END AS hi "
+                 f"{after}"
+                 f"RETURN coalesce(r.source, lo.entity_id) AS source, "
+                 f"       coalesce(r.target, hi.entity_id) AS target, "
+                 f"       lo.entity_id AS lo, hi.entity_id AS hi, r "
+                 f"ORDER BY lo, hi LIMIT $limit")
         try:
             with self._session(database) as session:
                 rows = list(session.run(query, **params))
@@ -204,12 +224,17 @@ class GraphStore:
         for row in rows:
             props = dict(row["r"])
             payload = {"source": row["source"], "target": row["target"], "extra": {}}
+            # The stored direction is reported above; it must not also leak
+            # into `extra`, or a round trip returns properties the caller never
+            # wrote.
+            props.pop("source", None)
+            props.pop("target", None)
             for key in EDGE_KNOWN:
                 payload[key] = props.pop(key, 0.0 if key == "weight" else "")
             payload["weight"] = float(payload.get("weight") or 0.0)
             payload["extra"] = {k: _plain(v) for k, v in props.items()}
             edges.append(payload)
-        next_cursor = (f"{rows[-1]['source']}\x1f{rows[-1]['target']}"
+        next_cursor = (f"{rows[-1]['lo']}\x1f{rows[-1]['hi']}"
                        if truncated and rows else None)
         return {"workspace": self.settings.graph_workspace, "count": len(edges),
                 "truncated": truncated, "edges": edges, "next_cursor": next_cursor}
@@ -218,9 +243,14 @@ class GraphStore:
                   database: str | None = None) -> dict:
         """Every relationship touching `entity_id`, either direction."""
         label = self.label
+        # Undirected (LightRAG's contract). The writer's original direction is
+        # stored on the relationship, so it is reported when present; a
+        # relationship without those props is the same from both ends, hence
+        # "both".
         query = (f"MATCH (n:`{label}` {{entity_id: $entity_id}})-[r:DIRECTED]-(m) "
                  f"RETURN n.entity_id AS center, m.entity_id AS neighbor, r, "
-                 f"startNode(r).entity_id AS source, endNode(r).entity_id AS target "
+                 f"coalesce(r.source, n.entity_id) AS source, "
+                 f"coalesce(r.target, m.entity_id) AS target "
                  f"LIMIT $limit")
         try:
             with self._session(database) as session:
@@ -233,12 +263,16 @@ class GraphStore:
         for row in rows:
             props = dict(row["r"])
             edge = {"source": row["source"], "target": row["target"], "extra": {}}
+            # The direction is reported as `direction`; the two properties that
+            # carry it must not also appear in `extra`.
+            props.pop("source", None)
+            props.pop("target", None)
             for key in EDGE_KNOWN:
                 edge[key] = props.pop(key, 0.0 if key == "weight" else "")
             edge["weight"] = float(edge.get("weight") or 0.0)
             edge["extra"] = {k: _plain(v) for k, v in props.items()}
-            # Direction is computed from the edge, not assumed: `-[r]-` matches
-            # both ways and the caller must know which is which.
+            # "out"/"in" come from the direction the writer stored, not from
+            # the physical edge. Undirected edges carry no meaningful direction.
             direction = ("out" if row["source"] == entity_id
                          else "in" if row["target"] == entity_id else "both")
             out.append({"neighbor": row["neighbor"], "direction": direction,
@@ -369,15 +403,30 @@ class GraphStore:
             with self._session(database) as session:
                 for start in range(0, len(rows), batch):
                     chunk = rows[start:start + batch]
-                    # ENDs are always written into the label so a traversal
-                    # from the gateway cannot walk into another workspace.
-                    # `MERGE` on an existing pair updates rather than duplicates.
+                    # Edges are undirected, matching LightRAG's BaseGraphStorage
+                    # ("all operations related to edges in graph should be
+                    # undirected"). A directional `MERGE (a)-[r]->(b)` stores
+                    # A->B and B->A as two relationships, which doubled every
+                    # edge LightRAG wrote through the gateway and made a lookup
+                    # from the "wrong" end miss.
+                    #
+                    # The merge is written canonically: endpoints are sorted, so
+                    # `(lo)-[r]-(hi)` always matches the same one relationship no
+                    # matter which end the caller named. `MERGE` with an
+                    # undirected pattern and both nodes bound is idempotent —
+                    # re-writing A->B then B->A leaves a single relationship.
+                    # ENDs stay inside the label so a traversal cannot walk
+                    # into another workspace.
                     result = session.run(
                         f"UNWIND $rows AS row "
-                        f"MATCH (a:`{label}` {{entity_id: row.src}}) "
-                        f"MATCH (b:`{label}` {{entity_id: row.tgt}}) "
-                        f"MERGE (a)-[r:DIRECTED]->(b) "
-                        f"SET r += row.props "
+                        f"WITH row, CASE WHEN row.src <= row.tgt "
+                        f"          THEN row.src ELSE row.tgt END AS lo, "
+                        f"          CASE WHEN row.src <= row.tgt "
+                        f"          THEN row.tgt ELSE row.src END AS hi "
+                        f"MATCH (a:`{label}` {{entity_id: lo}}) "
+                        f"MATCH (b:`{label}` {{entity_id: hi}}) "
+                        f"MERGE (a)-[r:DIRECTED]-(b) "
+                        f"SET r += row.props, r.source = row.src, r.target = row.tgt "
                         f"RETURN count(r) AS n", rows=chunk).single()
                     written += int(result["n"]) if result else 0
         except Neo4jError as exc:
@@ -406,9 +455,11 @@ class GraphStore:
         label = self.label
         try:
             with self._session(database) as session:
+                # Undirected: the pair is one relationship regardless of which
+                # end the caller names, matching how `upsert_edges` stores it.
                 record = session.run(
                     f"MATCH (a:`{label}` {{entity_id: $source}})"
-                    f"-[r:DIRECTED]->(b:`{label}` {{entity_id: $target}}) "
+                    f"-[r:DIRECTED]-(b:`{label}` {{entity_id: $target}}) "
                     f"DELETE r RETURN count(r) AS removed",
                     source=source, target=target).single()
         except Neo4jError as exc:

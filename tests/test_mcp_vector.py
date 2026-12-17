@@ -133,7 +133,8 @@ class FakeVectorStore:
     def backfill_metadata(self, client, *, collection, document_id, items) -> dict:
         return {"collection": collection, "requested": len(list(items)), "updated": 1}
 
-    def search(self, client, *, collection, query_vectors, top_k, filter=None) -> list[dict]:
+    def search(self, client, *, collection, query_vectors, top_k, filter=None,
+               radius=None) -> list[dict]:
         return [{
             "chunk_id": "doc1-0", "document_id": "doc1", "content": "hello world",
             "title": "White paper", "url": "minio://test-documents/documents/doc1/a.pdf",
@@ -171,7 +172,8 @@ def test_vector_search_returns_chunk_contract(vector_server) -> None:
                           "page", "chunk_index", "score", "metadata"}
     assert chunk["page"] == 12
     assert chunk["metadata"]["section"] == "3.2"
-    assert data["query"] == {"collection": "tmp_documents", "top_k": 5, "filter": None}
+    assert data["query"] == {"collection": "tmp_documents", "top_k": 5,
+                             "filter": None, "radius": None}
 
 
 def test_vector_upsert_decodes_base64_vectors(vector_server) -> None:

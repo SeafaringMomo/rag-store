@@ -66,7 +66,8 @@ class FakeVectorStore:
         return {"collection": name, "created": True, "index_created": True,
                 "loaded": True, "dimension": dimension}
 
-    def search(self, _client, *, collection, query_vectors, top_k, filter=None) -> list[dict]:
+    def search(self, _client, *, collection, query_vectors, top_k, filter=None,
+               radius=None) -> list[dict]:
         return [{"chunk_id": "doc1-0", "document_id": "doc1", "content": "hit",
                  "title": "T", "url": None, "page": 2, "chunk_index": 0, "score": 0.9,
                  "metadata": {"doc_name": "a.md", "section": "S", "chunk_index": 0,
@@ -226,10 +227,13 @@ class FakeGraphStore:
                       if entity_id not in (e["source"], e["target"])]
         return 1 if existed else 0
 
-    def delete_edge(self, source, target):
+    def delete_edge(self, source, target, *, database=None):
+        # Undirected, like the real store: the pair is one relationship from
+        # either end.
+        pair = {source, target}
         before = len(self.edges)
         self.edges = [e for e in self.edges
-                      if not (e["source"] == source and e["target"] == target)]
+                      if {e["source"], e["target"]} != pair]
         return before - len(self.edges)
 
 
@@ -984,3 +988,145 @@ def test_graph_limit_above_the_ceiling_is_refused(rest_app) -> None:
     response = client.get("/v1/graph/nodes?limit=100000", headers=AUTH)
 
     assert response.status_code == 422
+
+
+# ------------------------------------------- workbench report: unknown fields
+def test_an_unknown_chunk_field_is_refused_not_dropped(rest_app) -> None:
+    """The reported bug: `entity_name` came back 200 and stored nothing.
+
+    pydantic's default silently ignores extras, so the caller got a success for
+    a write that discarded its field. The body is now refused with the field
+    named, which is actionable.
+    """
+    client, vector, *_ = rest_app
+    vector_bytes = base64.b64encode(b"\x00\x00\x80\x3f").decode()
+
+    response = client.put("/v1/vector/collections/docs/documents/d1/chunks",
+                          headers=AUTH, json={"collection": "docs",
+                                              "chunks": ["x"],
+                                              "vectors": [vector_bytes],
+                                              "entity_name": "杭州"})
+
+    assert response.status_code == 422
+    assert "entity_name" in response.json()["message"]
+    assert vector.upserts == []
+
+
+def test_a_collection_create_with_fields_is_refused_not_ignored(rest_app) -> None:
+    """`fields` was accepted and the fixed schema silently ignored it."""
+    client, *_ = rest_app
+
+    response = client.post("/v1/vector/collections", headers=AUTH,
+                           json={"collection": "docs", "dimension": 4,
+                                 "fields": [{"name": "entity_name"}]})
+
+    assert response.status_code == 422
+    assert "fields" in response.json()["message"]
+
+
+def test_an_unknown_search_field_is_refused(rest_app) -> None:
+    """`output_fields` does not exist; pretending it does is worse than a 422."""
+    client, *_ = rest_app
+    vector = base64.b64encode(b"\x00\x00\x80\x3f").decode()
+
+    response = client.post("/v1/vector/chunks/search", headers=AUTH,
+                           json={"collection": "tmp_documents",
+                                 "query_vector": vector,
+                                 "output_fields": ["entity_name"]})
+
+    assert response.status_code == 422
+    assert "output_fields" in response.json()["message"]
+
+
+# --------------------------------------------------- workbench report: top_k
+def test_top_k_above_the_old_ceiling_is_now_accepted(rest_app) -> None:
+    """The reported bug: `top_k=51` was a bare 422 with no way to configure it."""
+    client, *_ = rest_app
+    vector = base64.b64encode(b"\x00\x00\x80\x3f").decode()
+
+    response = client.post("/v1/vector/chunks/search", headers=AUTH,
+                           json={"collection": "tmp_documents",
+                                 "query_vector": vector, "top_k": 51})
+
+    assert response.status_code == 200
+    assert response.json()["query"]["top_k"] == 51
+
+
+def test_top_k_over_the_setting_is_refused_with_the_limit_named(rest_app) -> None:
+    """The ceiling is a setting, and the 422 says what it is."""
+    import dataclasses
+
+    client, *_ = rest_app
+    # `routes()` captures the context at build time; replace it on the app so
+    # the request reads a lowered ceiling without rebuilding the app.
+    # The TestClient's app is a chain of ASGI wrappers; `state.rest` lives on
+    # the innermost Starlette app.
+    inner = client.app
+    while not hasattr(inner, "state") and hasattr(inner, "app"):
+        inner = inner.app
+    ctx = inner.state.rest
+    inner.state.rest = dataclasses.replace(
+        ctx, settings=dataclasses.replace(ctx.settings, max_top_k=60))
+    vector = base64.b64encode(b"\x00\x00\x80\x3f").decode()
+
+    response = client.post("/v1/vector/chunks/search", headers=AUTH,
+                           json={"collection": "tmp_documents",
+                                 "query_vector": vector, "top_k": 61})
+
+    assert response.status_code == 422
+    assert "60" in response.json()["message"]
+
+
+# --------------------------------------------- workbench report: radius/search
+def test_radius_is_forwarded_to_the_store(rest_app, monkeypatch) -> None:
+    """`radius` is LightRAG's similarity floor; dropping it widened results."""
+    client, vector_store, *_ = rest_app
+    seen = {}
+    original = vector_store.search
+
+    def spy(_client, **kwargs):
+        seen.update(kwargs)
+        return original(_client, **kwargs)
+
+    monkeypatch.setattr(vector_store, "search", spy)
+    encoded = base64.b64encode(b"\x00\x00\x80\x3f").decode()
+
+    response = client.post("/v1/vector/chunks/search", headers=AUTH,
+                           json={"collection": "tmp_documents",
+                                 "query_vector": encoded, "radius": 0.75})
+
+    assert response.status_code == 200
+    assert seen["radius"] == 0.75
+    assert response.json()["query"]["radius"] == 0.75
+
+
+# ------------------------------------------ workbench report: REST edge delete
+def test_the_rest_surface_can_delete_an_edge(rest_app) -> None:
+    """The reported gap: edge delete existed only as an MCP tool."""
+    client, _, _, graph = rest_app
+    client.post("/v1/graph/nodes", headers=AUTH,
+                json={"nodes": [{"entity_id": "a"}, {"entity_id": "b"}]})
+    client.post("/v1/graph/edges", headers=AUTH,
+                json={"edges": [{"source": "a", "target": "b"}]})
+
+    response = client.request("DELETE", "/v1/graph/edges",
+                              headers=AUTH, params={"source": "b", "target": "a"})
+
+    assert response.status_code == 200
+    assert response.json()["removed"] == 1
+    assert graph.edges == []
+
+
+def test_deleting_an_edge_requires_the_write_scope(rest_app, monkeypatch) -> None:
+    import rag_store.rest as rest
+
+    monkeypatch.setattr(rest, "_caller", lambda request: rest.Caller(
+        client_id="reader", subject="reader", scopes=frozenset({"rag:read"})))
+    client, _, _, graph = rest_app
+    graph.edges.append({"source": "a", "target": "b"})
+
+    response = client.request("DELETE", "/v1/graph/edges", headers=AUTH,
+                              params={"source": "a", "target": "b"})
+
+    assert response.status_code == 403
+    assert graph.edges
