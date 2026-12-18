@@ -318,6 +318,23 @@ class RestContext:
     limiter: Any = None
 
 
+def _http_date(value: str) -> str:
+    """An ISO-8601 timestamp as the RFC 9110 `Last-Modified` form.
+
+    Falls back to the value verbatim: a backend reporting an unexpected format
+    should cost a header, not the whole request.
+    """
+    from datetime import datetime, timezone
+
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+
 def _json(model: BaseModel, status: int = 200) -> JSONResponse:
     return JSONResponse(model.model_dump(mode="json"), status_code=status)
 
@@ -850,11 +867,34 @@ def routes(settings: Settings | None = None) -> list[Route]:
             return _json(object_contracts.ObjectPayload.model_validate(payload))
 
         async def stat_object(request, c, caller) -> Response:
+            """`HEAD`: the object's metadata as real HTTP headers, empty body.
+
+            The metadata has to come from `stat`, not from a GET's payload: a
+            GET answers `413` above the inline ceiling, which is what made the
+            largest objects the ones with no readable size. Nothing here
+            constructs an `ObjectPayload`, so no size limit applies.
+
+            `Content-Length` is the object's, not the response envelope's: an
+            HTTP HEAD must describe the representation a GET would return, and
+            a client reading it as "size of this object" is reading the only
+            thing the header can mean.
+            """
             key = validation.object_key(request.path_params["key"])
             _reject_bucket_shaped_key(key, request.method)
             bucket = request.query_params.get("bucket") or None
-            payload = c.objects.stat_object(key, bucket=bucket)
-            return _json(object_contracts.ObjectStat.model_validate(payload))
+            stat = object_contracts.ObjectStat.model_validate(
+                c.objects.stat_object(key, bucket=bucket))
+            headers = {
+                "content-length": str(stat.size),
+                "content-type": stat.content_type or "application/octet-stream",
+                "x-object-bucket": stat.bucket,
+                "x-object-key": stat.key,
+            }
+            if stat.etag:
+                headers["etag"] = f'"{stat.etag.strip(chr(34))}"'
+            if stat.last_modified:
+                headers["last-modified"] = _http_date(stat.last_modified)
+            return Response(status_code=200, headers=headers)
 
         async def delete_object(request, c, caller) -> Response:
             key = validation.object_key(request.path_params["key"])
@@ -918,10 +958,15 @@ def routes(settings: Settings | None = None) -> list[Route]:
                    SERVER_OBJECT, "object_presign", presign, resource=RESOURCE_BUCKET),
             _route("/objects/{key:path}", ["PUT"], SCOPE_WRITE, SERVER_OBJECT,
                    "object_put", put_object, resource=RESOURCE_BUCKET),
-            _route("/objects/{key:path}", ["GET"], SCOPE_READ, SERVER_OBJECT,
-                   "object_get", get_object, resource=RESOURCE_BUCKET),
+            # HEAD is declared before GET on purpose. Starlette adds HEAD to a
+            # GET route automatically, so a HEAD declared after it is never
+            # reached: every HEAD was answered by `get_object`, which built the
+            # full inline payload (413 above the ceiling) and whose envelope
+            # length was mistaken for the object's size.
             _route("/objects/{key:path}", ["HEAD"], SCOPE_READ, SERVER_OBJECT,
                    "object_stat", stat_object, resource=RESOURCE_BUCKET),
+            _route("/objects/{key:path}", ["GET"], SCOPE_READ, SERVER_OBJECT,
+                   "object_get", get_object, resource=RESOURCE_BUCKET),
             _route("/objects/{key:path}", ["DELETE"], SCOPE_WRITE, SERVER_OBJECT,
                    "object_remove", delete_object, resource=RESOURCE_BUCKET),
         ]
@@ -1475,12 +1520,17 @@ def openapi(settings: Settings | None = None) -> dict:
         "/v1/graph/search": {
             "get": {"operationId": "graph_search",
                     "summary": "Entities whose id or description contains q",
+                    "description": ("Substring match, case-insensitive. Hits are "
+                                    "returned under `hits`; `total` equals "
+                                    "`len(hits)` and `truncated` says whether "
+                                    "more nodes matched than `limit`."),
                     "security": [{"bearer": []}],
                     "parameters": [
                         {"name": "q", "in": "query", "required": True,
                          "schema": {"type": "string"}},
                         {"name": "limit", "in": "query",
-                         "schema": {"type": "integer", "default": 20}}],
+                         "schema": {"type": "integer", "default": 20,
+                                    "maximum": 100}}],
                     "responses": {"200": ok(graph_contracts.GraphSearchResult),
                                   **errors}}},
         "/v1/me": {
@@ -1512,10 +1562,29 @@ def openapi(settings: Settings | None = None) -> dict:
                     "security": [{"bearer": []}],
                     "parameters": [_path_param("key"), _bucket_param()],
                     "responses": {"200": ok(object_contracts.ObjectPayload), **errors}},
-            "head": {"operationId": "object_stat", "summary": "Size, ETag and type",
+            "head": {"operationId": "object_stat",
+                     "summary": "Object metadata in HTTP headers, no body",
+                     "description": ("Returns `Content-Length` (the object's "
+                                     "byte count), `Content-Type`, `ETag` and "
+                                     "`Last-Modified`, plus `X-Object-Bucket` "
+                                     "and `X-Object-Key`. Not subject to the "
+                                     "inline size limit: an object too large "
+                                     "for `GET` still answers 200 here."),
                      "security": [{"bearer": []}],
                      "parameters": [_path_param("key"), _bucket_param()],
-                     "responses": {"200": ok(object_contracts.ObjectStat), **errors}},
+                     "responses": {
+                         "200": {
+                             "description": "The object exists; metadata is in the headers",
+                             "headers": {
+                                 "Content-Length": {"schema": {"type": "integer"},
+                                                    "description": "Object size in bytes"},
+                                 "Content-Type": {"schema": {"type": "string"}},
+                                 "ETag": {"schema": {"type": "string"}},
+                                 "Last-Modified": {"schema": {"type": "string"}},
+                                 "X-Object-Bucket": {"schema": {"type": "string"}},
+                                 "X-Object-Key": {"schema": {"type": "string"}},
+                             }},
+                         **errors}},
             "delete": {"operationId": "object_remove", "summary": "Remove an object",
                        "security": [{"bearer": []}],
                        "parameters": [_path_param("key"), _bucket_param()],

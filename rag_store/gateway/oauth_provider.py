@@ -207,6 +207,15 @@ class SimpleOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
         self.store.revoke(token.token)
 
     # ------------------------------------------------------------ helpers
+    def authenticate_operator(self, password: str, subject: str = "") -> str:
+        """Verify an operator's credentials and return the token subject.
+
+        Public so the device flow (`/device`) authenticates exactly the way the
+        consent page does: one identity model, one place a password is checked.
+        Raises `PermissionError` on a bad login.
+        """
+        return self._authenticate(password, subject)
+
     def _authenticate(self, password: str, subject: str) -> str:
         """Who this approval is for. Raises `PermissionError` on a bad login."""
         if self._access_store is not None:

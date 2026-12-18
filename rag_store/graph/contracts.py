@@ -99,16 +99,32 @@ class GraphSubgraph(BaseModel):
 
 
 class GraphSearchHit(BaseModel):
+    """One match.
+
+    `score` is a match rank, not a similarity: `1.0` when the query occurs in
+    `entity_id`, `0.5` when it occurs only in `description`.
+    """
+
     entity_id: str
-    score: float = 0.0
+    score: float = Field(default=0.0,
+                         description="1.0 for an entity_id match, 0.5 for a description match")
     entity_type: str = ""
     description: str = ""
 
 
 class GraphSearchResult(BaseModel):
+    """Substring search over `entity_id` and `description`.
+
+    `total` is the number of hits in this response and equals `len(hits)`;
+    `truncated` says whether more nodes matched than `limit` allowed. Paging is
+    not offered — narrow the query instead.
+    """
+
     workspace: str
     query: str
-    total: int = 0
+    total: int = Field(default=0, description="Number of hits returned, equal to len(hits)")
+    truncated: bool = Field(default=False,
+                            description="More nodes matched than `limit`")
     hits: list[GraphSearchHit] = Field(default_factory=list)
 
 

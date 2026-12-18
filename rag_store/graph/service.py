@@ -319,6 +319,10 @@ class GraphStore:
         creates it with a CJK analyzer, so reusing it here would make the
         gateway's semantics depend on an index it did not create. A scoring
         full-text search is a separate feature.
+
+        `score` is a match rank, not a similarity: 1.0 when the query appears in
+        `entity_id`, 0.5 when it appears only in `description`. Results are
+        ordered by `entity_id` so repeated calls return the same page.
         """
         label = self.label
         cypher = (f"MATCH (n:`{label}`) "
@@ -326,20 +330,24 @@ class GraphStore:
                   f"OR toLower(coalesce(n.description, '')) CONTAINS toLower($q) "
                   f"RETURN n.entity_id AS entity_id, coalesce(n.entity_type, '') AS entity_type, "
                   f"coalesce(n.description, '') AS description "
-                  f"LIMIT $limit")
+                  f"ORDER BY entity_id LIMIT $limit")
         try:
             with self._session(database) as session:
                 rows = list(session.run(cypher, q=query, limit=limit + 1))
         except Neo4jError as exc:
             raise GraphStoreError(f"Neo4j search failed: {exc}") from exc
-        total = len(rows)
+        # One extra row is requested only to tell "there are more matches" from
+        # "that is all". Reporting it as `total` made `total` say limit+1 for
+        # any truncated result, which read as "limit+1 matches" and never
+        # matched the length of `hits`.
+        truncated = len(rows) > limit
         rows = rows[:limit]
         hits = [{"entity_id": r["entity_id"],
                  "score": 1.0 if query.lower() in r["entity_id"].lower() else 0.5,
                  "entity_type": r["entity_type"],
                  "description": r["description"]} for r in rows]
         return {"workspace": self.settings.graph_workspace, "query": query,
-                "total": total, "hits": hits}
+                "total": len(hits), "truncated": truncated, "hits": hits}
 
     # ------------------------------------------------------------- write
     def upsert_nodes(self, nodes: Iterable[dict], *,

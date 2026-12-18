@@ -5,7 +5,8 @@
 /mcp/vector    → vector tools (Milvus)      } only when RAG_STORE_MCP_ENABLED
 /mcp/object    → object tools (MinIO)       } is true
 /mcp/graph     → graph tools (Neo4j)        }
-/authorize/consent, /oauth/*, /.well-known/*  → OAuth 2.1 authorization server
+/authorize/consent, /device, /.well-known/*   → OAuth 2.1 authorization server
+/device_authorization, /token                 → device code grant (RFC 8628)
 /healthz, /metrics                            → operations
 ```
 
@@ -17,6 +18,7 @@ Auth modes (`RAG_STORE_AUTH_MODE`):
 * `dev` — a static token from `RAG_STORE_DEV_TOKEN` is accepted.
 * `oauth` — RFC 8414/9728 metadata, authorization-code + PKCE, and the local
   consent page (its password is a plain form field, so TLS belongs in front).
+  A device code grant (RFC 8628) serves clients that have no browser.
 """
 from __future__ import annotations
 
@@ -29,6 +31,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
 from rag_store.gateway.consent import consent_endpoint
+from rag_store.gateway.device import DeviceAuthorization
 from rag_store.gateway.oauth_provider import SimpleOAuthProvider
 from rag_store.gateway.store import OAuthStore
 from rag_store.sdk import metrics
@@ -240,9 +243,92 @@ def build_app(settings: Settings | None = None) -> Starlette:
         async def consent(request):
             return await consent_endpoint(provider, request)
 
+        # --- OAuth grants the SDK does not implement ---------------------
+        # The SDK's `/authorize` and `/token` come back wrapped in ASGI
+        # middleware, so `route.endpoint` is not a request handler. Rebuilding
+        # the handlers from the same provider is what those routes do; it also
+        # lets `/token` dispatch the device grant before delegating every other
+        # grant to the SDK unchanged.
+        from mcp.server.auth.handlers.authorize import AuthorizationHandler
+        from mcp.server.auth.handlers.token import TokenHandler
+        from mcp.server.auth.middleware.client_auth import ClientAuthenticator
+        from mcp.server.transport_security import (
+            DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware)
+        from starlette.routing import request_response
+
+        sdk_authorize = AuthorizationHandler(provider).handle
+        sdk_token = TokenHandler(
+            provider, ClientAuthenticator(provider),
+            identity_assertion_enabled=False).handle
+
+        def limited(endpoint):
+            """Wrap a request handler the way the SDK's own routes do."""
+            return RequestBodyLimitMiddleware(
+                request_response(endpoint),
+                max_body_size=DEFAULT_MAX_REQUEST_BODY_SIZE)
+
+        # RFC 8628 device code grant.
+        device = DeviceAuthorization(provider, base_url=settings.base_url)
+
+        async def authorize(request):
+            # RFC 6749 §4.1.2.1 distinguishes "this client may not use this
+            # grant" (`unauthorized_client`) from "the request is malformed"
+            # (`invalid_request`). The SDK answers `invalid_request` for an
+            # unknown client, which a configuration script cannot act on, so
+            # the client lookup is repeated here purely to pick the code. Every
+            # other check — redirect_uri, scope, PKCE — stays in the SDK.
+            if request.method == "GET":
+                client_id = request.query_params.get("client_id", "")
+            else:
+                form = await request.form()
+                client_id = str(form.get("client_id", ""))
+            if client_id and await provider.get_client(client_id) is None:
+                return JSONResponse(
+                    {"error": "unauthorized_client",
+                     "error_description": f"Client ID '{client_id}' is not registered"},
+                    status_code=400, headers={"Cache-Control": "no-store"})
+            return await sdk_authorize(request)
+
+        async def token(request):
+            form = await request.form()
+            if form.get("grant_type") == device.GRANT_TYPE:
+                status, payload = await device.redeem(str(form.get("device_code", "")))
+                return JSONResponse(payload, status_code=status,
+                                    headers={"Cache-Control": "no-store",
+                                             "Pragma": "no-cache"})
+            return await sdk_token(request)
+
+        async def device_authorize(request):
+            return await device.authorize(request)
+
+        async def device_verify(request):
+            return await device.verification(request)
+
+        # The SDK's metadata document is built from a fixed grant list, so it is
+        # rebuilt with the device grant and `device_authorization_endpoint`
+        # advertised; a grant absent from the metadata cannot be discovered.
+        metadata_routes = [
+            Route("/.well-known/oauth-authorization-server",
+                  device_authorization_metadata(settings),
+                  methods=["GET", "OPTIONS"]),
+        ]
+        device_routes = [
+            Route("/authorize", limited(authorize), methods=["GET", "POST"]),
+            Route("/device_authorization", device_authorize, methods=["POST"]),
+            Route("/device", device_verify, methods=["GET", "POST"]),
+            Route("/token", token, methods=["POST", "OPTIONS"]),
+        ]
+        # The SDK routes this module replaces outright. Everything else — the
+        # resource metadata, /revoke — is kept as it is.
+        replaced = ("/.well-known/oauth-authorization-server", "/token", "/authorize")
+        sdk_routes = [route for route in auth_routes
+                      if getattr(route, "path", "") not in replaced]
+
         extra_routes = [
-            *auth_routes,
+            *metadata_routes,
+            *sdk_routes,
             *resource_routes,
+            *device_routes,
             Route("/authorize/consent", consent, methods=["GET", "POST"]),
         ]
         # The provider is also the token verifier: the services get a verifier
@@ -336,6 +422,41 @@ def build_app(settings: Settings | None = None) -> Starlette:
                                    "oauth-protected-resource/v1")
             if settings.auth_mode.lower() == "oauth" else None)
     return app
+
+
+def device_authorization_metadata(settings: Settings):
+    """The RFC 8414 document, with the device grant advertised.
+
+    Rebuilt from the SDK's own builder so every field it already sets (scopes,
+    PKCE methods, revocation endpoint) stays identical; only the two
+    device-specific members are added. `device_authorization_endpoint` is
+    defined by RFC 8628 §4 and is not a field of the SDK's `OAuthMetadata`, so
+    the extra member is added to the serialized document rather than to the
+    model.
+    """
+    from mcp.server.auth.routes import build_metadata
+    from mcp.server.auth.settings import (ClientRegistrationOptions,
+                                          RevocationOptions)
+    from pydantic import AnyHttpUrl
+
+    issuer = AnyHttpUrl(settings.base_url)
+    metadata = build_metadata(
+        issuer, None,
+        ClientRegistrationOptions(enabled=False, valid_scopes=list(ALL_SCOPES),
+                                  default_scopes=[ALL_SCOPES[0]]),
+        RevocationOptions(enabled=True))
+    document = metadata.model_dump(exclude_none=True, mode="json")
+    document["grant_types_supported"] = [
+        *(document.get("grant_types_supported")
+          or ["authorization_code", "refresh_token"]),
+        "urn:ietf:params:oauth:grant-type:device_code"]
+    document["device_authorization_endpoint"] = (
+        f"{settings.base_url}/device_authorization")
+
+    async def endpoint(_request):
+        return JSONResponse(document, headers={"Cache-Control": "public, max-age=3600"})
+
+    return endpoint
 
 
 def _dev_no_consent(settings: Settings):

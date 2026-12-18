@@ -300,3 +300,49 @@ def test_edge_direction_props_do_not_leak_into_extra(graph) -> None:
 
     assert edge["source"] == "a" and edge["target"] == "b"
     assert edge["extra"] == {}
+
+
+# ------------------------------------------------- workbench report: A2
+def _search_rows(driver, rows):
+    driver.session_obj._rows = rows
+
+
+def test_search_returns_hits_and_reports_whether_it_truncated(graph) -> None:
+    """`total` used to be `limit + 1` for any truncated result — the extra row
+    the query asks for to *detect* truncation was being reported as a match, so
+    `total` never equalled `len(hits)`."""
+    store, driver = graph
+    _search_rows(driver, [
+        {"entity_id": "ProbeA", "entity_type": "t", "description": "d"},
+        {"entity_id": "ProbeB", "entity_type": "t", "description": "d"},
+        {"entity_id": "ProbeC", "entity_type": "t", "description": "d"},
+    ])
+
+    payload = store.search("Probe", limit=2)
+
+    assert payload["total"] == 2 == len(payload["hits"])
+    assert payload["truncated"] is True
+    assert [hit["entity_id"] for hit in payload["hits"]] == ["ProbeA", "ProbeB"]
+
+
+def test_search_score_is_a_rank_not_a_similarity(graph) -> None:
+    """`1.0` means the query is in `entity_id`; `0.5` means only the description."""
+    store, driver = graph
+    _search_rows(driver, [
+        {"entity_id": "Probe", "entity_type": "", "description": "d"},
+        {"entity_id": "Other", "entity_type": "", "description": "mentions probe"},
+    ])
+
+    payload = store.search("probe", limit=10)
+
+    assert {hit["entity_id"]: hit["score"] for hit in payload["hits"]} == {
+        "Probe": 1.0, "Other": 0.5}
+
+
+def test_search_results_are_ordered_so_a_repeat_call_is_stable(graph) -> None:
+    store, driver = graph
+
+    store.search("Probe", limit=2)
+
+    query, _params = driver.log[-1]
+    assert "ORDER BY entity_id" in query, query

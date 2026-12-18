@@ -207,7 +207,8 @@ class FakeGraphStore:
                  "description": n.get("description", "")}
                 for n in self.nodes.values()
                 if query.lower() in n["entity_id"].lower()][:limit]
-        return {"workspace": "base", "query": query, "total": len(hits), "hits": hits}
+        return {"workspace": "base", "query": query, "total": len(hits),
+                "truncated": False, "hits": hits}
 
     def upsert_nodes(self, nodes, *, database=None):
         for node in nodes:
@@ -1130,3 +1131,82 @@ def test_deleting_an_edge_requires_the_write_scope(rest_app, monkeypatch) -> Non
 
     assert response.status_code == 403
     assert graph.edges
+
+
+# ------------------------------------------------ workbench report: A1 (HEAD)
+def test_head_returns_the_objects_size_not_the_envelope_length(rest_app) -> None:
+    """The reported bug: `Content-Length` came from the JSON envelope.
+
+    Starlette adds HEAD to a GET route automatically, and the GET route was
+    declared first, so HEAD was answered by `get_object`: it built the full
+    inline payload and the framework measured that. The length therefore grew
+    with the *key*, not the object.
+    """
+    client, _vector, objects, _graph = rest_app
+    objects.objects["documents/probe/a.md"] = b"abc"
+
+    response = client.head("/v1/objects/documents/probe/a.md", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.headers["content-length"] == "3"
+    assert response.headers["content-type"].startswith("text/plain")
+
+
+def test_head_does_not_grow_with_the_key_length(rest_app) -> None:
+    """Two 3-byte objects whose keys differ in length must report the same size."""
+    client, _vector, objects, _graph = rest_app
+    short, long = "a.md", "a" * 20 + ".md"
+    objects.objects[f"documents/probe/{short}"] = b"abc"
+    objects.objects[f"documents/probe/{long}"] = b"abc"
+
+    first = client.head(f"/v1/objects/documents/probe/{short}", headers=AUTH)
+    second = client.head(f"/v1/objects/documents/probe/{long}", headers=AUTH)
+
+    assert first.headers["content-length"] == second.headers["content-length"] == "3"
+
+
+def test_head_works_above_the_inline_limit(rest_app) -> None:
+    """The objects GET cannot return are exactly the ones that need HEAD.
+
+    `stat` reads metadata only, so no inline ceiling applies and the answer is
+    a 200 with the real size — not the 413 the GET path produced.
+    """
+    client, _vector, objects, _graph = rest_app
+    objects.objects["documents/probe/big.bin"] = b"x" * 2_000_000
+
+    response = client.head("/v1/objects/documents/probe/big.bin", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.headers["content-length"] == "2000000"
+
+
+def test_head_names_the_object_and_bucket_it_answered_for(rest_app) -> None:
+    client, _vector, objects, _graph = rest_app
+    objects.objects["documents/probe/a.md"] = b"abc"
+
+    response = client.head("/v1/objects/documents/probe/a.md?bucket=other-bucket",
+                           headers=AUTH)
+
+    assert response.headers["x-object-bucket"] == "other-bucket"
+    assert response.headers["x-object-key"] == "documents/probe/a.md"
+
+
+def test_head_of_a_missing_object_is_404(rest_app) -> None:
+    client, _vector, objects, _graph = rest_app
+    objects.stat_object = lambda key, bucket=None: (_ for _ in ()).throw(
+        __import__("rag_store.object.service", fromlist=["ObjectNotFound"])
+        .ObjectNotFound(f"object {key} does not exist"))
+
+    response = client.head("/v1/objects/documents/probe/none.md", headers=AUTH)
+
+    assert response.status_code == 404
+
+
+def test_head_answers_200_with_no_body(rest_app) -> None:
+    """A HEAD response must not carry a representation."""
+    client, _vector, objects, _graph = rest_app
+    objects.objects["documents/probe/a.md"] = b"abc"
+
+    response = client.head("/v1/objects/documents/probe/a.md", headers=AUTH)
+
+    assert response.content == b""

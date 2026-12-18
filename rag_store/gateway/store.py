@@ -60,6 +60,21 @@ CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
     created_at TEXT NOT NULL,
     revoked INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS oauth_devices (
+    device_code TEXT PRIMARY KEY,
+    user_code TEXT NOT NULL UNIQUE,
+    client_id TEXT NOT NULL,
+    scopes TEXT NOT NULL,
+    resource TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    approved INTEGER NOT NULL DEFAULT 0,
+    denied INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    interval_secs INTEGER NOT NULL DEFAULT 5,
+    last_polled_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_devices_client ON oauth_devices(client_id);
 CREATE INDEX IF NOT EXISTS idx_access_client ON oauth_access_tokens(client_id);
 CREATE INDEX IF NOT EXISTS idx_refresh_client ON oauth_refresh_tokens(client_id);
 """
@@ -235,6 +250,90 @@ class OAuthStore:
                 updated += cursor.rowcount
         return updated
 
+    # ------------------------------------------------------------ devices
+    def put_device(self, device_code: str, *, user_code: str, client_id: str,
+                   scopes: list[str], resource: str, expires_at: float,
+                   interval: int) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT INTO oauth_devices(device_code,user_code,client_id,scopes,"
+                "resource,created_at,expires_at,interval_secs) VALUES(?,?,?,?,?,?,?,?)",
+                (device_code, user_code, client_id, " ".join(scopes), resource,
+                 _now_iso(), expires_at, int(interval)))
+
+    def load_device(self, device_code: str) -> dict | None:
+        """Read a device record; returns it even when expired so the caller can
+        report `expired_token` rather than `invalid_grant`."""
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM oauth_devices WHERE device_code=?",
+                               (device_code,)).fetchone()
+        return dict(row) if row else None
+
+    def load_device_by_user_code(self, user_code: str) -> dict | None:
+        now = time.time()
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM oauth_devices WHERE user_code=?", (user_code,)).fetchone()
+        if not row or row["expires_at"] < now:
+            return None
+        return dict(row)
+
+    def approve_device(self, user_code: str, subject: str) -> dict | None:
+        """Bind a verified identity to a pending device code.
+
+        The subject is recorded, not the password: the polling client redeems
+        the device code later and the token carries this identity. A record
+        already approved or denied is not overwritten, so a second person who
+        learns the user code cannot take over a completed authorization.
+        """
+        now = time.time()
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM oauth_devices WHERE user_code=?", (user_code,)).fetchone()
+            if not row or row["expires_at"] < now or row["approved"] or row["denied"]:
+                return None
+            conn.execute(
+                "UPDATE oauth_devices SET approved=1, subject=? WHERE user_code=?",
+                (subject, user_code))
+        return {"client_id": row["client_id"], "scopes": row["scopes"],
+                "resource": row["resource"], "subject": subject}
+
+    def deny_device(self, user_code: str) -> bool:
+        now = time.time()
+        with self.connection() as conn:
+            cursor = conn.execute(
+                "UPDATE oauth_devices SET denied=1 "
+                "WHERE user_code=? AND approved=0 AND denied=0 AND expires_at >= ?",
+                (user_code, now))
+        return cursor.rowcount > 0
+
+    def take_device(self, device_code: str) -> dict | None:
+        """Consume an approved device code exactly once.
+
+        The delete is conditional and its row count decides the winner: two
+        polls can both read the approved row, and an unconditional delete would
+        let both issue a token. Whoever's DELETE removes a row gets the record;
+        the other sees `rowcount == 0` and is refused.
+        """
+        now = time.time()
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM oauth_devices WHERE device_code=?", (device_code,)).fetchone()
+            if not row or row["expires_at"] < now or not row["approved"] or row["denied"]:
+                return None
+            cursor = conn.execute(
+                "DELETE FROM oauth_devices WHERE device_code=? AND approved=1 "
+                "AND denied=0 AND expires_at >= ?", (device_code, now))
+            if cursor.rowcount != 1:
+                return None
+            conn.execute("DELETE FROM oauth_devices WHERE expires_at < ?", (now,))
+        return dict(row)
+
+    def note_device_poll(self, device_code: str) -> None:
+        with self.connection() as conn:
+            conn.execute("UPDATE oauth_devices SET last_polled_at=? WHERE device_code=?",
+                         (time.time(), device_code))
+
     # ------------------------------------------------------------ helpers
     def stats(self) -> dict[str, Any]:
         with self.connection() as conn:
@@ -246,6 +345,7 @@ class OAuthStore:
                 "active_access_tokens": count("oauth_access_tokens", "revoked=0"),
                 "active_refresh_tokens": count("oauth_refresh_tokens", "revoked=0"),
                 "pending_authorizations": count("oauth_pending"),
+                "pending_devices": count("oauth_devices"),
             }
 
 
