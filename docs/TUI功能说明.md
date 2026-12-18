@@ -84,24 +84,38 @@ export RAG_STORE_TUI_TOKEN=<access token>
 
 ### 3.1 oauth 模式取 token
 
-TUI 不发起浏览器跳转，`oauth` 模式下需先取得 access token。在网关机运行
-`store_token.py`（同目录需放置 `rag-store-ca.crt`），该脚本直接提交同意页
-表单，无需浏览器：
+TUI 不发起浏览器跳转，`oauth` 模式下需先取得 access token。取 token 使用
+仓库中的 [`store_token.py`](store_token.py)：把网关的 `rag-store-ca.crt` 放在
+该脚本同目录，然后运行（脚本直接提交同意页表单，无需浏览器）。`--redirect-uri`
+须与该 client 在网关登记的回调地址完全一致，下例为 `workbench` 的登记值：
 
 ```bash
-cd ~/code/RAG/tui_oauth
-python3 store_token.py --username admin
+cd ~/code/RAG/rag-store/docs
+cp /path/to/rag-store-ca.crt .
+python3 store_token.py --username admin \
+  --redirect-uri http://127.0.0.1:1579/oauth/callback
 # 提示 password: 输入该账号密码；最后一行输出 access token
 ```
 
 脚本将 token 打印到标准输出，诊断信息写入标准错误，可直接捕获：
 
 ```bash
-TOKEN=$(cd ~/code/RAG/tui_oauth && \
-        RAG_STORE_USER=admin RAG_STORE_PASSWORD='<密码>' python3 store_token.py 2>/dev/null)
+TOKEN=$(cd ~/code/RAG/rag-store/docs && \
+        RAG_STORE_USER=admin RAG_STORE_PASSWORD='<密码>' python3 store_token.py \
+        --username admin --redirect-uri http://127.0.0.1:1579/oauth/callback 2>/dev/null)
 ```
 
 `RAG_STORE_PASSWORD` 会进入 shell 历史，交互输入更安全。
+
+默认只输出 access token。加 `--json` 则输出完整的 token 文档，包含
+`refresh_token`，用于需要长期运行的场景：
+
+```bash
+cd ~/code/RAG/rag-store/docs
+python3 store_token.py --username admin \
+  --redirect-uri http://127.0.0.1:1579/oauth/callback --json > /path/to/token.json
+chmod 600 /path/to/token.json
+```
 
 access token 默认有效期为 1 小时。持有 refresh token（默认 30 天）时可在过期
 后换取新 token，无需重新授权：
@@ -309,6 +323,8 @@ scp operator@10.63.59.6:/tmp/rag-store-ca.crt ~/rag-store-ca.crt
 | SSH 断线后 TUI 退出 | 未在 `tmux` 中运行 | 下次在 `tmux` 会话中启动 |
 | 中文乱码 | 终端非 UTF-8 | `export LANG=C.UTF-8` |
 | `store_token.py` 报 404 | 网关处于 `dev` 模式 | `dev` 模式不注册 `/authorize`，切回 `oauth` |
+| `store_token.py` 报 400 `unauthorized_client` | `--client-id` 未在网关登记 | 用 `rag-store-seed-client` 登记该 client |
+| `store_token.py` 报 400 `invalid_request` | `--redirect-uri` 与该 client 登记的地址不一致 | 使两者完全一致 |
 
 ## 8. 安全约定
 

@@ -30,7 +30,8 @@ rag_store/                 该仓库根目录
   docs/TUI功能说明.md       运维终端的操作手册
   docs/rag-workbench接入方法.md  rag-workbench 接入 Milvus / MinIO / Neo4j
   docs/MinIO直连方案.md     大对象上传：预签名、直连与独立项目边界
-  docs/workbench反馈处理.md  workbench 联调 8 个问题的排查与处理
+  docs/RAG-WORKBENCH-API-FEEDBACK.md  workbench 联调反馈与处理结论
+  docs/store_token.py      无浏览器取 token 的脚本（标准库，不进镜像）
   tests/                   进程内契约测试（不需要 Milvus / MinIO / Neo4j）
   Dockerfile               两阶段构建，非 root，/data 卷
   pyproject.toml
@@ -75,7 +76,8 @@ MCP 默认关闭（`RAG_STORE_MCP_ENABLED=false`），原因是其 Streamable HT
 - `dev`：静态 token，拥有全部 scope，且在 `dev` 模式下视为部署 owner
   （所有库与桶免授权）。用于本机开发与首次自举建号。
 - `oauth`：OAuth 2.1 授权码 + PKCE。客户端预先登记，用户通过同意页登录，
-  token 的身份即用户账号。
+  token 的身份即用户账号。无浏览器客户端（CI、常驻服务）使用设备码授权
+  （RFC 8628），无需驱动同意页表单。
 
 权限分三层：账号角色（`admin` / `member`）、资源级授权（按库/桶精确匹配）、
 配额限流。另有响应层控制：字段隐藏与敏感词脱敏。细节见
@@ -186,6 +188,11 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
   --redirect-uri https://10.63.59.6:8765/callback \
   --scope rag:read --scope rag:write
 ```
+
+仓库还提供 [`docs/store_token.py`](docs/store_token.py)：只依赖标准库，把网关的
+`rag-store-ca.crt` 放在同目录后运行，即可在无浏览器的情况下取得 token；加
+`--json` 输出含 `refresh_token` 的完整 token 文档。它面向运维调试，常驻客户端应
+使用设备码授权（见 [`docs/API.md`](docs/API.md) 第 3.3 节）。
 
 ## 8. 测试
 

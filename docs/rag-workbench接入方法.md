@@ -71,7 +71,8 @@ curl --cacert /etc/ssl/certs/rag-store-ca.crt \
   https://10.63.59.6:8765/.well-known/oauth-authorization-server
 ```
 
-- 支持的 grant：`authorization_code`、`refresh_token`
+- 支持的 grant：`authorization_code`、`refresh_token`、
+  `urn:ietf:params:oauth:grant-type:device_code`
 - 客户端须预先登记（动态注册关闭）。在网关侧登记：
 
   ```bash
@@ -83,9 +84,32 @@ curl --cacert /etc/ssl/certs/rag-store-ca.crt \
   `--redirect-uri` 必须与 workbench 实际发送的值完全一致。回调地址不必能被
   网关主动访问，但 workbench 须能接收该重定向。
 
-workbench 尚未实现授权码流程时，可临时使用网关机上的 `store_token.py`
-（见 [`TUI功能说明.md`](TUI功能说明.md) 第 3.1 节）取得 token 手工配置。
-其默认有效期为 1 小时，不适合长期运行；workbench 应实现 refresh。
+workbench 若以常驻服务或 CI 形式运行、没有浏览器，应实现设备码授权
+（RFC 8628），无需驱动同意页表单：
+
+```python
+# 1. 申请设备码
+POST /device_authorization
+  client_id=rag-workbench
+  scope=rag:read rag:write
+# -> device_code、user_code、verification_uri、interval
+
+# 2. 运维在 verification_uri 输入 user_code 并批准（一次性）
+
+# 3. 按 interval 轮询
+POST /token
+  grant_type=urn:ietf:params:oauth:grant-type:device_code
+  device_code=<device_code>
+  client_id=rag-workbench
+# authorization_pending 表示尚未批准；拿到 access_token 与 refresh_token 即完成
+```
+
+错误码与轮询规则见 [`API.md`](API.md) 第 3.3 节。该流程签发的 token 与授权码
+流程完全等价，subject 为批准它的账号。
+
+调试阶段也可使用仓库中的 [`store_token.py`](store_token.py) 手工取得 token
+（用法见 [`TUI功能说明.md`](TUI功能说明.md) 第 3.1 节）；加 `--json` 可同时得到
+refresh token。该方式依赖对同意页 HTML 的解析，长期运行应改用设备码授权。
 
 ## 4. 账号、角色与授权
 

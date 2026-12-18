@@ -167,6 +167,74 @@ POST /token
 > `code` 是先校验、后消费：PKCE 或 redirect 校验失败时 code 仍可重试，
 > 只有成功换到 token 才作废。
 
+手工取得 token 的可执行示例见 [`store_token.py`](store_token.py)（同一套流程，
+以脚本提交同意页表单）。无浏览器且需要长期运行的客户端应使用第 3.3 节的设备码
+授权，不依赖同意页的表单结构。
+
+### 3.3 设备码授权（无浏览器客户端，RFC 8628）
+
+无图形界面的客户端（CI、服务器上的常驻服务）不必驱动同意页表单，改用设备码授权。
+`/.well-known/oauth-authorization-server` 的 `grant_types_supported` 包含
+`urn:ietf:params:oauth:grant-type:device_code`，并给出
+`device_authorization_endpoint`。
+
+**第一步，申请设备码**：
+
+```
+POST /device_authorization          # form-urlencoded
+  client_id=<id>
+  scope=rag:read rag:write          # 可省略；省略时取该客户端登记的全部 scope
+```
+
+```json
+{ "device_code": "...", "user_code": "FP6W-CTCP",
+  "verification_uri": "https://10.63.59.6:8765/device",
+  "verification_uri_complete": "https://10.63.59.6:8765/device?user_code=FP6W-CTCP",
+  "expires_in": 900, "interval": 5 }
+```
+
+- `client_id` 未登记返回 `401 invalid_client`；
+- 请求的 scope 超出该客户端的登记范围返回 `400 invalid_scope`。
+
+**第二步，运维批准**：在任意可访问网关的机器上打开 `verification_uri`
+（`GET /device`），输入 `user_code`、账号与密码并批准（`POST /device`）。
+`user_code` 不区分大小写，可带空格或省略连字符。
+
+**第三步，轮询换取 token**：
+
+```
+POST /token                          # form-urlencoded
+  grant_type=urn:ietf:params:oauth:grant-type:device_code
+  device_code=<device_code>
+  client_id=<id>
+```
+
+成功时响应与授权码流程相同（含 `refresh_token`）。未成功时按 RFC 8628 §3.5 返回
+`400` 与下列之一：
+
+| `error` | 含义 | 客户端动作 |
+| --- | --- | --- |
+| `authorization_pending` | 运维尚未批准 | 按 `interval` 秒后重试 |
+| `slow_down` | 轮询快于 `interval` | 延长间隔后重试 |
+| `access_denied` | 运维拒绝 | 停止 |
+| `expired_token` | 设备码过期（默认 900 秒） | 重新申请 |
+| `invalid_grant` | 设备码不存在或已被使用 | 停止 |
+
+一个设备码只签发一次 token：批准后首次成功轮询即消费该码。token 的 subject 是
+批准它的账号，权限模型与授权码流程一致。
+
+### 3.4 `/authorize` 的错误码
+
+按 RFC 6749 §4.1.2.1 区分原因，便于自动化脚本判断该改哪一侧：
+
+| 情况 | 响应 |
+| --- | --- |
+| `client_id` 未登记 | `400 unauthorized_client` |
+| `redirect_uri` 未在该客户端登记 | `400 invalid_request` |
+| `redirect_uri` 指向已登记地址但其它参数不合法 | `400 invalid_request` |
+
+错误体为 `{"error", "error_description", "state"}`；`state` 在请求带有时回显。
+
 ## 4. 通用约定
 
 ### 4.1 向量编码
@@ -443,7 +511,7 @@ POST /v1/vector/collections/docs/chunks/backfill
 | `POST` | `/v1/objects/buckets` | `rag:write` | 确保 bucket 存在（幂等） |
 | `PUT` | `/v1/objects/{key}?bucket=` | `rag:write` | base64 请求体写入 |
 | `GET` | `/v1/objects/{key}?bucket=` | `rag:read` | base64 响应体读取 |
-| `HEAD` | `/v1/objects/{key}?bucket=` | `rag:read` | 大小 / ETag / 类型（无响应体） |
+| `HEAD` | `/v1/objects/{key}?bucket=` | `rag:read` | 对象元数据写在响应头，无响应体 |
 | `DELETE` | `/v1/objects/{key}?bucket=` | `rag:write` | 删除单个对象 |
 | `POST` | `/v1/objects/{key}/presign?bucket=` | `rag:write` | 签发临时 GET/PUT URL |
 
@@ -476,6 +544,30 @@ PUT /v1/objects/documents/d1/a.md
 **内联上限**：`GET` 只返回不超过 `RAG_STORE_MAX_INLINE_KB`（默认 1024）的对象；
 超过时返回 `413 payload_too_large`，`detail.presign_endpoint` 给出该对象对应的
 presign 路径，改用 `/presign` 拿临时 URL 直连 MinIO，字节不经过网关。
+
+**元数据（`HEAD`）**：`HEAD /v1/objects/{key}` 返回空 body，对象元数据在响应头：
+
+```http
+HTTP/1.1 200 OK
+Content-Length: 2048
+Content-Type: text/markdown
+ETag: "3f8a1c..."
+Last-Modified: Thu, 17 Dec 2026 08:40:00 GMT
+X-Object-Bucket: documents
+X-Object-Key: documents/d1/a.md
+```
+
+| 响应头 | 含义 |
+| --- | --- |
+| `Content-Length` | **对象字节数**，不是响应信封长度 |
+| `Content-Type` | 对象写入时记录的类型 |
+| `ETag` | MinIO 返回的 ETag（带引号） |
+| `Last-Modified` | 对象最后修改时间（RFC 9110 格式） |
+| `X-Object-Bucket` / `X-Object-Key` | 实际访问的 bucket 与 key，用于核对 `?bucket=` |
+
+`HEAD` **不受内联上限约束**：它不读取对象内容，因此超过 `RAG_STORE_MAX_INLINE_KB`
+的对象同样返回 `200` 与真实大小。对象不存在返回 `404 not_found`，错误体与其他
+接口相同。需要读取内容时用 `GET`（受上限约束）或 `/presign`。
 
 签发临时 URL：
 
@@ -626,6 +718,32 @@ DELETE /v1/graph/edges?source=杭州&target=阿里巴巴
   "edges": [ { "source": "阿里巴巴", "target": "杭州", "...": "..." } ],
   "truncated": false }
 ```
+
+搜索（`entity_id` 或 `description` 的子串匹配，大小写不敏感）：
+
+```
+GET /v1/graph/search?q=Probe&limit=20      # rag:read
+```
+
+```json
+{ "workspace": "base", "query": "Probe", "total": 2, "truncated": false,
+  "hits": [ { "entity_id": "ProbeA", "score": 1.0,
+              "entity_type": "t", "description": "d" },
+            { "entity_id": "ProbeB", "score": 0.5,
+              "entity_type": "t", "description": "contains Probe" } ] }
+```
+
+| 字段 | 语义 |
+| --- | --- |
+| `hits` | 命中列表。**不是** `entities`，字段名固定为 `hits` |
+| `hits[].score` | 匹配等级，不是相似度：`entity_id` 命中为 `1.0`，仅 `description` 命中为 `0.5` |
+| `hits[].entity_type` / `description` | 该实体的对应属性，缺失时为空字符串 |
+| `total` | 本次返回的命中数，恒等于 `len(hits)` |
+| `truncated` | 匹配数超过 `limit` 时为 `true`，此时 `hits` 只含前 `limit` 条 |
+| `limit` | 默认 20，上限 100 |
+
+该接口不提供分页：结果按 `entity_id` 升序返回，需要更精确的结果时收窄 `q`。
+不支持按 `entity_type` 过滤；需要按类型筛选时用 `GET /v1/graph/nodes?entity_type=`。
 
 - `depth`：1–3，默认 1（变长 Cypher 的展开量随深度快速增长）。
 - `limit`：列举默认 100、上限 1000；`subgraph` 默认 200、上限 1000。
