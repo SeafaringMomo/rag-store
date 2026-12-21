@@ -407,23 +407,42 @@ def _milvus_default(settings: Settings) -> str:
 
 
 def _authorize(ctx: RestContext, caller: Caller, resource: str, name: str,
-               *, write: bool) -> None:
+               *, write: bool, explicit: bool = True) -> None:
     """Refuse a resource the caller was not granted.
 
     Admins reach everything. A member must have an explicit grant for this
     exact name; a missing grant is a 403 and not a fallback to the default
     resource, because "I forgot the parameter" must not silently land in
     somebody else's data.
+
+    `explicit` says whether the caller named the resource or the request fell
+    back to the configured default. A member who named nothing gets 400 ("say
+    which"), not 403 ("that one is not yours"): the former is a caller mistake
+    the message can correct, the latter points at a grant that is not the
+    problem. The distinction has to be passed in, because by the time
+    `_requested_name` has run the name is always filled.
     """
+    if _is_admin(ctx, caller):
+        return
     if not name:
         raise RestError(400, "invalid_request",
                         f"{resource} is required for a member credential")
-    if _is_admin(ctx, caller):
-        return
     if ctx.access is None:  # defensive: `_role_of` already returned admin
         return
     if not ctx.access.can_access(caller.subject, resource, name, write=write):
         metrics.AUTH_FAILURES.labels(reason="resource_not_granted").inc()
+        # An omission that resolved to a resource the member does not hold is a
+        # missing parameter, not a denied one: a grant for the default would
+        # have let the call through, so the caller's next step is "name the
+        # resource", and saying "no access to <default>" sends them looking for
+        # a grant that is not the problem. A named resource keeps the 403.
+        if not explicit:
+            raise RestError(
+                400, "invalid_request",
+                f"{resource} is required for a member credential: the default "
+                f"({name!r}) is not granted to this account. Name one with "
+                f"?{'bucket' if resource == RESOURCE_BUCKET else 'database'}=",
+                detail={"resource": resource, "default": name})
         raise RestError(
             403, "insufficient_scope",
             f"this credential has no {'write' if write else 'read'} access to "
@@ -638,8 +657,13 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
             _require(caller, scope)
             _check_rate(ctx, caller)
             if resource is not None:
+                # Whether the caller named the resource decides 400 vs 403 for a
+                # member; `_requested_name` fills in the default, so the answer
+                # has to be read from the request before that happens.
+                named = bool(request.query_params.get(
+                    "bucket" if resource == RESOURCE_BUCKET else "database"))
                 name = _requested_name(request, resource, ctx.settings)
-                _authorize(ctx, caller, resource, name,
+                _authorize(ctx, caller, resource, name, explicit=named,
                            write=request.method not in ("GET", "HEAD"))
             response = await handler(request, ctx, caller)
         except RestError as exc:
@@ -1101,7 +1125,12 @@ def routes(settings: Settings | None = None) -> list[Route]:
             role = _role_of(c, caller)
             user = (c.access.get_user(caller.subject)
                     if c.access is not None and caller.subject else None)
-            grants = ([GrantOut(resource=g.resource, name=g.name, write=g.write)
+            # Plain dicts, not `GrantOut` instances: `CallerIdentity` validates
+            # its list items, and a model instance passed where the field is
+            # declared as a model is re-validated from its `dict` form, which a
+            # nested model does not satisfy. Every member with a grant got a 422
+            # here; an admin has no grants, which is why it looked fine.
+            grants = ([{"resource": g.resource, "name": g.name, "write": g.write}
                        for g in c.access.grants(caller.subject)]
                       if c.access is not None and caller.subject else [])
             return _json(CallerIdentity(

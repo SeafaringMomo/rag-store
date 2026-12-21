@@ -249,9 +249,12 @@ def test_a_member_cannot_omit_the_database_to_land_on_the_default(access_app) ->
     granted = client.get("/v1/vector/collections", headers=AUTH)
 
     # Omission resolves to the configured default, and the gate checked *that*.
-    assert granted.status_code in (200, 403)
-    if granted.status_code == 403:
-        assert granted.json()["detail"]["name"] == settings_default
+    # A granted default is allowed through; an ungranted one is a 400 that names
+    # the default it resolved to, so the caller is told to pass the parameter
+    # rather than sent looking for a grant that is not the problem.
+    assert granted.status_code in (200, 400)
+    if granted.status_code == 400:
+        assert granted.json()["detail"]["default"] == settings_default
 
 
 def test_a_default_database_grant_uses_the_name_milvus_actually_opens(
@@ -795,3 +798,46 @@ def test_deleting_a_client_removes_it_and_a_missing_one_is_404(monkeypatch,
     assert client.delete("/v1/oauth/clients/gone").status_code == 200
     assert client.get("/v1/oauth/clients").json()["count"] == 0
     assert client.delete("/v1/oauth/clients/gone").status_code == 404
+
+
+# --------------------------------------- permission-matrix round: two defects
+def test_me_returns_grants_for_a_member_that_has_them(access_app) -> None:
+    """`/v1/me` was a 422 for every member holding a grant.
+
+    The handler built `GrantOut` instances and handed them to `CallerIdentity`,
+    whose list field re-validates its items from their `dict` form — which a
+    nested model does not satisfy. An admin has no grants, so the bug was
+    invisible from the account most testing used.
+    """
+    client, _vector, _objects, _graph, store, as_user = access_app
+    # A subject of its own: the fixture's store is shared with the other tests
+    # in this file, several of which grant things to "member".
+    store.put_user("granted_member", role="member")
+    store.set_grant("granted_member", "milvus_database", "perm_alpha", write=True)
+    as_user("granted_member")
+
+    response = client.get("/v1/me", headers=AUTH)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["role"] == "member"
+    assert body["grants"] == [{"resource": "milvus_database",
+                               "name": "perm_alpha", "write": True}]
+
+
+def test_omitting_an_ungranted_database_is_400_not_403(access_app) -> None:
+    """A member who names nothing must be told to name something.
+
+    403 says "that resource is not yours", which sends the caller to look for a
+    grant. When the resource was never named, the answer is 400: the default is
+    simply not granted, and any name they do hold would have worked.
+    """
+    client, *_ = access_app
+    _client, _vector, _objects, _graph, store, as_user = access_app
+    as_user("member")
+
+    response = client.get("/v1/vector/collections", headers=AUTH)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_request"
+    assert "database=" in response.json()["message"]
