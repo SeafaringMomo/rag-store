@@ -28,6 +28,8 @@ docs/配置说明.md        configuration, data files, bind address and TLS
 docs/权限说明.md        identities, resource grants, quotas, response filtering
 docs/TUI功能说明.md     TUI operator manual (install, login, pages, remote use)
 docs/rag-workbench接入方法.md  rag-workbench connecting to the three backends
+docs/RAG-WORKBENCH-API-FEEDBACK.md  workbench feedback, verdicts and overreach log
+docs/store_token.py     browser-free token fetch (stdlib; not in the image)
 tests/                 in-process contract tests (no backends needed)
 Dockerfile             two-stage build, non-root, /data volume (the release artifact)
 pyproject.toml
@@ -129,6 +131,26 @@ A RAG application that uses this service mirrors a few keys in its own `.env`
 (`RAG_STORE_AUTH_MODE`, `RAG_STORE_DEV_TOKEN`, the host/port,
 `RAG_STORE_MAX_INLINE_KB`); those must stay in sync with this file. The
 workbench (`rag-workbench`, formerly `SimpleRAG`) already uses the same names.
+
+## The workbench is a client, never a privileged one
+
+`rag-workbench` sits outside the trust boundary and reaches the backends only
+through the gateway, with a token and its grants. Any request that would widen
+its authority is a security decision, not a feature, and is recorded rather than
+implemented quietly:
+
+- **Record every overreach in `docs/RAG-WORKBENCH-API-FEEDBACK.md`**: asking for
+  `rag:admin` where `rag:read`/`rag:write` suffices, expecting an admin route to
+  answer a read/write token, wanting direct Milvus/Neo4j access, wanting a
+  gateway check relaxed or a limit removed, or reading/deleting a resource it
+  holds no grant for.
+- **Report it to the user in the reply** in the same turn, with what was asked,
+  what granting it would expose, and the verdict. Do not pre-approve it.
+- **Answer with the model, not a bypass.** A refused route is usually an
+  identity question (`GET /v1/me`), a missing parameter (a documented one), or a
+  real gap that belongs in the API — say which. `RAG_STORE_ALLOW_PUBLIC_BIND`,
+  the grant checks and the inline-size ceiling are not negotiable to make a
+  client work.
 
 ## Code style
 
