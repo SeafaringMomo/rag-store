@@ -180,6 +180,7 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
 | `rag-store-tui` | 运维终端（需 `.[tui]` 额外依赖） |
 | `rag-store-seed-client` | 本地登记 OAuth 客户端 |
 | `rag-store-pki` | 管理自带 TLS 的私有 CA：`init`/`status`/`ca-out`/`renew` |
+| `rag-store-migrate` | 把 SQLite 中的审计、账号、OAuth 数据迁入 PostgreSQL |
 
 `oauth` 模式下首次部署时，登记客户端需要 `rag:admin`，而获取 token 又需要
 先有客户端。`rag-store-seed-client` 直接写网关数据库打破此循环：

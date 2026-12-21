@@ -90,9 +90,19 @@ _AUTOINCREMENT = re.compile(
     r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", re.IGNORECASE)
 
 
+#: SQLite's `REAL` is a double. PostgreSQL's `REAL` is float4, which holds only
+#: ~7 significant digits: a Unix timestamp near 1.8e9 is rounded to a multiple
+#: of 128, so an `expires_at` written as "now + 60" could read back as already
+#: expired and a device code or token would be rejected the moment it was
+#: issued. The SQLite schema is translated to `DOUBLE PRECISION`, which is the
+#: same type SQLite was actually storing.
+_REAL = re.compile(r"\bREAL\b", re.IGNORECASE)
+
+
 def _postgres_ddl(script: str) -> str:
-    return _AUTOINCREMENT.sub(
+    script = _AUTOINCREMENT.sub(
         "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY", script)
+    return _REAL.sub("DOUBLE PRECISION", script)
 
 
 class _PostgresConnection:

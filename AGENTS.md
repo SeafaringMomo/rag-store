@@ -113,8 +113,12 @@ PostgreSQL schema when `RAG_STORE_DATABASE_URL` is set. The stores write SQLite
 dialect; the PostgreSQL connection translates `?` to `%s` and the DDL rewrites
 `AUTOINCREMENT`, so there is one copy of every statement. A new statement must
 work on both: qualify a column in an `ON CONFLICT ... DO UPDATE` (PostgreSQL
-calls it ambiguous otherwise) and read `SELECT COUNT(*)` by an alias, never by
-position. `DatabaseError` is the one exception type both backends raise.
+calls it ambiguous otherwise), read `SELECT COUNT(*)` by an alias rather than by
+position, and never rely on a bare `REAL` staying a double — SQLite's `REAL` is
+an 8-byte double, PostgreSQL's is float4, and a Unix timestamp near 1.8e9 is
+then rounded to 128-second granularity, which made a freshly issued device code
+read as expired. The DDL translation maps `REAL` to `DOUBLE PRECISION`.
+`DatabaseError` is the one exception type both backends raise.
 
 **The audit trail holds identifiers, never the text.** Every REST request and
 `tools/call` is written to `RAG_STORE_AUDIT_DATABASE` with its route/tool name

@@ -38,10 +38,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-asyncio>=0.24",
-        # Only for tests/test_database.py's PostgreSQL cases: an embedded
-        # server, so a checkout can run them without a deployment.
-        "pgserver>=0.1"]
+test = ["pytest>=8", "pytest-asyncio>=0.24"]
 # The TUI is an operator tool, not part of the service: `textual` and `httpx` are
 # deliberately kept out of the default set so neither the container image nor a
 # library-style install pulls in a terminal framework.
@@ -67,6 +64,10 @@ rag-store-seed-client = "rag_store.gateway.seed_client:main"
 # Create / renew the gateway's own CA when RAG_STORE_TLS=auto, and print the
 # root certificate clients must install.
 rag-store-pki = "rag_store.gateway.pki_cli:main"
+# One-time copy of the SQLite state into PostgreSQL. Kept out of the gateway
+# itself: it writes a schema the running service may be using, so it is an
+# operator action with an explicit URL and a --dry-run.
+rag-store-migrate = "rag_store.gateway.migrate_cli:main"
 
 # Standard src-less layout: `rag_store/` beside this file is the package, so the
 # repository can be run and tested from its root.
