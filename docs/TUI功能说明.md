@@ -160,15 +160,22 @@ curl -s -X PUT https://127.0.0.1:8765/v1/users/workbench/grants --cacert $CA \
 # 4. 改回 RAG_STORE_AUTH_MODE=oauth、host=0.0.0.0，重启后按 3.1 取 token
 ```
 
-亦可直接写库创建账号，适用于 `oauth` 模式下的应急场景：
+亦可直接写库创建账号，适用于 `oauth` 模式下的应急场景。以下命令读取网关配置，
+写入其实际使用的数据库（SQLite 或 PostgreSQL），在网关机上执行：
 
 ```bash
 cd ~/code/RAG/rag-store
 .venv/bin/python - <<'PY'
 from rag_store.gateway.access import AccessStore
 from rag_store.sdk.settings import load_settings
-AccessStore(load_settings().audit_database.with_name("access.sqlite3")).put_user(
-    "admin", role="admin", display_name="管理员", password="<强密码>")
+
+settings = load_settings()
+# `settings.database(...)` 返回 RAG_STORE_DATABASE_URL 选定的后端，
+# 因此记录落在网关实际读取的位置。
+store = AccessStore(settings.database(
+    settings.audit_database.with_name("access.sqlite3")))
+store.put_user("admin", role="admin", display_name="管理员",
+               password="<强密码>")
 PY
 ```
 

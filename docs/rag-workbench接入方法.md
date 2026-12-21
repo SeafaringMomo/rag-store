@@ -101,7 +101,7 @@ POST /token
   grant_type=urn:ietf:params:oauth:grant-type:device_code
   device_code=<device_code>
   client_id=rag-workbench
-# authorization_pending 表示尚未批准；拿到 access_token 与 refresh_token 即完成
+# authorization_pending 表示尚未批准；取得 access_token 与 refresh_token 即完成
 ```
 
 错误码与轮询规则见 [`API.md`](API.md) 第 3.3 节。该流程签发的 token 与授权码

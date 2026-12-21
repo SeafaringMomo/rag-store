@@ -125,7 +125,7 @@ WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://10.63
 }
 ```
 
-先 `POST` 那个 `presign_endpoint` 拿到 URL，再直接向 MinIO 取字节。
+先 `POST` 该 `presign_endpoint` 取得 URL，再直接向 MinIO 取字节。
 
 每个响应都回带请求侧传入的 `x-request-id`（没有则为空串），可用于对账审计。
 
@@ -334,7 +334,7 @@ GET /v1/health          # rag:read
 
 整体 `status` 只有在三个后端都连通时才是 `connected`。单个后端不可达仍返回
 `200`，在对应字段给出 `error`，运维据此定位是哪一个。`object.bucket_ready`
-表示配置的 bucket 是否已存在——健康检查只读，不会替你创建它。
+表示配置的 bucket 是否已存在。健康检查为只读，不会创建 bucket。
 
 另有 `GET /healthz`（免鉴权，仅网关自身存活与配置）和 `GET /metrics`（Prometheus）。
 
@@ -614,7 +614,7 @@ POST /v1/objects/buckets
 ```
 
 `bucket` 也可以放在查询串里（`POST /v1/objects/buckets?bucket=documents`），与
-其它对象路由一致；body 和查询串同时给出且不一致时返回 `422`，不会替你挑一个。
+其它对象路由一致；body 与查询串同时给出且不一致时返回 `422`，不代为选择。
 
 **没有删除 bucket 的路由。** `/v1/objects/buckets/<name>` 是 bucket 管理的保留
 命名空间，`DELETE`/`PUT`/`GET` 落在它上面返回 `400 invalid_request` 并说明原因
@@ -810,7 +810,9 @@ GET /v1/audit?limit=100&status=&tool=&server=&since=   # rag:admin
 - 过滤参数全部可选；`since` 用 ISO-8601 时间戳，`limit` 上限 1000。
 - **不回传 `detail`**：它可能含调用方数据；审计记录的是"发生了什么"，不是重放请求体。
 - **不记录内容**：从没有对象字节、chunk 文本或图谱描述进入这张表。
-- 该表位于 `RAG_STORE_AUDIT_DATABASE`（容器里是 `/data/audit.sqlite3`）。
+- 该表位于网关自身的数据库中：默认是 `RAG_STORE_AUDIT_DATABASE`（容器内为
+  `/data/audit.sqlite3`），配置 `RAG_STORE_DATABASE_URL` 后为同一 PostgreSQL
+  schema 中的 `audit_log` 表。见 [`配置说明.md`](配置说明.md) 第 3 节。
 
 ---
 
@@ -894,7 +896,8 @@ curl -X DELETE $BASE/v1/oauth/clients/workbench -H "Authorization: Bearer $ADMIN
 
 路由：`GET /v1/oauth/clients`、`PUT /v1/oauth/clients`、`DELETE /v1/oauth/clients/{client_id}`。
 
-**首次部署用本地命令**：登记客户端需要 `rag:admin`，而拿 token 又需要先有客户端。在跑网关的机器上直接写库，不在 HTTP 上开口子：
+**首次部署用本地命令**：登记客户端需要 `rag:admin`，而取得 token 又需要先有
+客户端。在运行网关的机器上直接写库，HTTP 上不开放该能力：
 
 ```bash
 rag-store-seed-client --client-id workbench \
@@ -902,13 +905,15 @@ rag-store-seed-client --client-id workbench \
   --scope rag:read --scope rag:write
 ```
 
-同样的 scope 校验，且会设 `token_endpoint_auth_method=none`（公开客户端 + PKCE）。
+与接口相同的 scope 校验；同时设置 `token_endpoint_auth_method=none`
+（公开客户端 + PKCE）。
 
 不在 `rag:read`/`rag:write`/`rag:admin` 内的 scope 返回 422。
 
 `auth_mode=dev` 时这些路由返回 **409**：客户端只对 OAuth 模式有意义。
 
-**scope 是上限，不是授予**。客户端拿到 `rag:write` 只意味着它*可以请求*写权限；用户仍须在同意页登录，且其角色与资源授权另行检查。
+**scope 是上限，不是授予**。客户端持有 `rag:write` 只表示它可以请求写权限；
+用户仍须在同意页登录，其角色与资源授权另行检查。
 
 ## 6. MCP 接口（兼容适配层）
 

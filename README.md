@@ -56,6 +56,10 @@ MCP 默认关闭（`RAG_STORE_MCP_ENABLED=false`），原因是其 Streamable HT
 网关是鉴权与审计的唯一入口。客户端只持有网关的 base URL 与 token，不需要
 后端凭据。
 
+网关自身的状态另有一个数据库：审计记录、用户与授权、配额、OAuth 客户端与
+token。默认是数据目录下的 SQLite 文件；配置 `RAG_STORE_DATABASE_URL` 后改用
+PostgreSQL 的一个 schema，使多个网关副本共享同一份状态。
+
 ## 3. 功能
 
 ### 3.1 三类存储
@@ -132,6 +136,10 @@ docker run --rm -p 10.63.59.6:8765:8765 -v rag-store-data:/data \
 默认监听 `127.0.0.1:8765`。对外提供服务前需完成 TLS 与绑定地址配置，见
 [`docs/配置说明.md`](docs/配置说明.md) 第 4、5 节。
 
+网关自身的状态（审计、账号、授权、OAuth token）默认位于 `/data` 卷；
+数据库后端的选型、切换与从 SQLite 迁移到 PostgreSQL 的方法见
+[`docs/配置说明.md`](docs/配置说明.md) 第 3 节。
+
 ## 6. 使用
 
 ### 6.1 客户端约定
@@ -180,7 +188,7 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
 | `rag-store-tui` | 运维终端（需 `.[tui]` 额外依赖） |
 | `rag-store-seed-client` | 本地登记 OAuth 客户端 |
 | `rag-store-pki` | 管理自带 TLS 的私有 CA：`init`/`status`/`ca-out`/`renew` |
-| `rag-store-migrate` | 把 SQLite 中的审计、账号、OAuth 数据迁入 PostgreSQL |
+| `rag-store-migrate` | 将审计、账号、授权与 OAuth 数据从 SQLite 迁入 PostgreSQL |
 
 `oauth` 模式下首次部署时，登记客户端需要 `rag:admin`，而获取 token 又需要
 先有客户端。`rag-store-seed-client` 直接写网关数据库打破此循环：
