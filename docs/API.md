@@ -75,6 +75,10 @@ Authorization: Bearer <access_token>
 每个路由声明它需要的 scope（见第 5 节各表），由网关在进入 handler 前校验，
 被拒绝的请求不会触碰任何后端。
 
+scope 之外还有资源授权一层：`member` 必须对目标 database / bucket 显式授权，
+`admin` 不受其约束。两层都通过才抵达后端；失败时的响应体与 `detail` 见
+[`权限说明.md`](权限说明.md) 第 3 节。
+
 ### 2.4 错误响应
 
 所有错误——**包括 `401`**——都是同一个结构，客户端只需一个解析分支：
@@ -98,8 +102,9 @@ WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://10.63
 
 | HTTP | `error` | 含义 |
 | --- | --- | --- |
+| `400` | `invalid_request` | 缺少必填参数，例如普通成员未指定 `?database=` / `?bucket=` |
 | `401` | `invalid_token` | 无 token，或 token 无效/过期 |
-| `403` | `insufficient_scope` | token 缺少所需 scope |
+| `403` | `insufficient_scope` | token 缺少所需 scope，或该账号对目标资源无授权 |
 | `404` | `not_found` | 未知路径，或目标实体/对象/bucket/集合不存在 |
 | `413` | `payload_too_large` | 对象超过内联上限，改用预签名 GET |
 | `422` | `invalid_request` | 参数不合法（含向量维度不符、key 非法、长度不符） |
@@ -773,7 +778,12 @@ GET /v1/me      # rag:read
 - `role` 为 `admin` 或 `member`；`rag:admin` 的 token 不会改变 `role`，两者
   是独立的一层。
 - `enabled=false` 表示 subject 存在但已被停用，此时的请求会在授权阶段被拒绝。
+- `grants` 是该 subject 的全部资源授权，按只读 / 读写区分；`admin` 不受其约束，
+  该列表通常为空。
 - 只返回调用者自己的授权，看不到其它账户。
+
+该接口只要求 `rag:read`，任何持有该 scope 的凭据均可调用；客户端据此判断一次
+`403` 是缺 scope、缺资源授权，还是账号已停用。
 
 ### 5.9 审计（`rag:admin`）
 
