@@ -1,10 +1,14 @@
 """Fixed-window rate limiting behind a replaceable interface.
 
 The gateway performs storage operations, whose latency is milliseconds to
-seconds; a SQLite counter is far below that cost. It is therefore the default,
-and this module exists mainly to make the *shape* of the answer stable: if the
-deployment ever outgrows one process and one file, a Redis implementation can
-be dropped in without touching a single caller.
+seconds; a counter row in the gateway's own database is far below that cost. It
+is therefore the default, and this module exists mainly to make the *shape* of
+the answer stable: if the deployment ever outgrows one database, a Redis
+implementation can be dropped in without touching a single caller.
+
+The counter lives in `usage_windows`, which is part of the same schema as the
+users and grants. With `RAG_STORE_DATABASE_URL` set that is PostgreSQL, so
+replicas share one counter instead of each counting against its own file.
 
 This is **soft limiting**: a fixed window can let through up to `2 * limit`
 across a boundary, and concurrent writers may both read the same counter. That
@@ -16,8 +20,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from rag_store.gateway.access import AccessStore
 
@@ -45,7 +48,7 @@ class NullRateLimiter:
         return RateDecision(allowed=True, limit=0, used=0, reset_at=0, retry_after=0)
 
 
-class SQLiteRateLimiter:
+class CounterRateLimiter:
     """A counter row per (subject, window).
 
     The window is aligned to a boundary rather than sliding: one integer per
@@ -66,9 +69,14 @@ class SQLiteRateLimiter:
         start = now - (now % window)
         reset_at = start + window
         with self.store.connection() as conn:
+            # `usage_windows.calls` is qualified because PostgreSQL reads an
+            # unqualified right-hand `calls` as ambiguous between the target
+            # row and `excluded`; SQLite accepts the qualified form too, so one
+            # statement serves both.
             conn.execute(
                 "INSERT INTO usage_windows(subject,window_start,calls) VALUES(?,?,1) "
-                "ON CONFLICT(subject,window_start) DO UPDATE SET calls=calls+1",
+                "ON CONFLICT(subject,window_start) DO UPDATE "
+                "SET calls=usage_windows.calls+1",
                 (subject, start))
             row = conn.execute("SELECT calls FROM usage_windows "
                                "WHERE subject=? AND window_start=?",
@@ -86,7 +94,12 @@ class SQLiteRateLimiter:
                             retry_after=0 if allowed else max(1, reset_at - now))
 
 
-def build_rate_limiter(database: Path, *, enabled: bool = True) -> RateLimiter:
+#: The pre-seam name, kept so no import has to change; the implementation is
+#: whatever `AccessStore`'s database is.
+SQLiteRateLimiter = CounterRateLimiter
+
+
+def build_rate_limiter(database: Any, *, enabled: bool = True) -> RateLimiter:
     if not enabled:
         return NullRateLimiter()
-    return SQLiteRateLimiter(AccessStore(database))
+    return CounterRateLimiter(AccessStore(database))

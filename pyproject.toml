@@ -29,10 +29,19 @@ dependencies = [
     "pydantic>=2.7,<3",
     "python-dotenv>=1,<2",
     "uvicorn[standard]>=0.30,<1",
+    # The gateway's own state (audit, users, grants, OAuth) is SQLite by default
+    # and PostgreSQL when RAG_STORE_DATABASE_URL is set. The driver is a hard
+    # dependency so a deployment that configures a URL does not have to rebuild
+    # the image to get it.
+    "psycopg[binary]>=3.2,<4",
+    "psycopg-pool>=3.2,<4",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-asyncio>=0.24"]
+test = ["pytest>=8", "pytest-asyncio>=0.24",
+        # Only for tests/test_database.py's PostgreSQL cases: an embedded
+        # server, so a checkout can run them without a deployment.
+        "pgserver>=0.1"]
 # The TUI is an operator tool, not part of the service: `textual` and `httpx` are
 # deliberately kept out of the default set so neither the container image nor a
 # library-style install pulls in a terminal framework.

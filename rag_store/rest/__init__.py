@@ -1634,10 +1634,11 @@ def rest_context(settings: Settings | None = None) -> RestContext:
     from rag_store.gateway.ratelimit import build_rate_limiter
 
     access_database = settings.audit_database.with_name("access.sqlite3")
-    access = AccessStore(access_database)
-    return RestContext(settings=settings, audit=AuditLog(settings.audit_database),
+    access = AccessStore(settings.database(access_database))
+    return RestContext(settings=settings,
+                       audit=AuditLog(settings.database(settings.audit_database)),
                        vector=VectorStore(settings), objects=ObjectStore(settings),
                        graph=GraphStore(settings), access=access,
                        policies=PolicyStore(access),
-                       limiter=build_rate_limiter(access_database,
+                       limiter=build_rate_limiter(settings.database(access_database),
                                                   enabled=settings.rate_limit_enabled))

@@ -133,6 +133,12 @@ class Settings:
     # that the machine does not know about.
     tls_hosts: str = _env("RAG_STORE_TLS_HOSTS")
     # ----------------------------------------------------------------- data
+    # Where the gateway's own state lives: the audit trail, users and grants,
+    # and the OAuth store. Empty means SQLite at `audit_database`; a libpq URL
+    # (`postgresql://...`) puts all three in one PostgreSQL schema, which is
+    # what a deployment with more than one replica needs.
+    database_url: str = _env("RAG_STORE_DATABASE_URL")
+    database_schema: str = _env("RAG_STORE_DB_SCHEMA", "ragstore")
     audit_database: Path = field(
         default_factory=lambda: _project_path("RAG_STORE_AUDIT_DATABASE",
                                               "data/audit.sqlite3"))
@@ -164,6 +170,17 @@ class Settings:
     @property
     def dev_scope_list(self) -> list[str]:
         return [s.strip() for s in self.dev_scopes.split(",") if s.strip()]
+
+    def database(self, path: Path | str):
+        """The backend for one store: PostgreSQL when configured, else SQLite.
+
+        Every store gets its own object, but with a URL they share the pool's
+        schema: `audit_database` names the SQLite file only.
+        """
+        from rag_store.sdk.database import database_for
+
+        return database_for(path, url=self.database_url,
+                            schema=self.database_schema)
 
     @property
     def base_url(self) -> str:

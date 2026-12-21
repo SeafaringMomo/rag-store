@@ -107,7 +107,16 @@ removed: a container must not depend on another application's database. The old
 module import and `Settings` is a frozen dataclass, so tests monkeypatch a
 whole settings object rather than individual attributes.
 
-**The audit trail lives in SQLite, never the text.** Every REST request and
+**The gateway's own state has one schema, two backends.** Audit, users, grants,
+quotas and OAuth live behind `rag_store.sdk.database`: SQLite by default, or one
+PostgreSQL schema when `RAG_STORE_DATABASE_URL` is set. The stores write SQLite
+dialect; the PostgreSQL connection translates `?` to `%s` and the DDL rewrites
+`AUTOINCREMENT`, so there is one copy of every statement. A new statement must
+work on both: qualify a column in an `ON CONFLICT ... DO UPDATE` (PostgreSQL
+calls it ambiguous otherwise) and read `SELECT COUNT(*)` by an alias, never by
+position. `DatabaseError` is the one exception type both backends raise.
+
+**The audit trail holds identifiers, never the text.** Every REST request and
 `tools/call` is written to `RAG_STORE_AUDIT_DATABASE` with its route/tool name
 and outcome, never the object body or chunk text. In a container this file and
 the OAuth store live on the `/data` volume — losing them loses every token.

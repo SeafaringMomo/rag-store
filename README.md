@@ -90,7 +90,8 @@ MCP 默认关闭（`RAG_STORE_MCP_ENABLED=false`），原因是其 Streamable HT
 
 ### 3.4 审计与可观测
 
-每一次 `/v1` 请求与 MCP `tools/call` 写入 SQLite：路由/工具名、调用者、
+每一次 `/v1` 请求与 MCP `tools/call` 写入网关数据库（默认 SQLite，配置
+`RAG_STORE_DATABASE_URL` 后为 PostgreSQL）：路由/工具名、调用者、
 作用域、目标、结果、耗时与字节数；不记录对象内容或 chunk 文本。另有
 Prometheus 指标（`/metrics`）与存活探针（`/healthz`）。
 
@@ -181,7 +182,7 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
 | `rag-store-pki` | 管理自带 TLS 的私有 CA：`init`/`status`/`ca-out`/`renew` |
 
 `oauth` 模式下首次部署时，登记客户端需要 `rag:admin`，而获取 token 又需要
-先有客户端。`rag-store-seed-client` 直接写 SQLite 打破此循环：
+先有客户端。`rag-store-seed-client` 直接写网关数据库打破此循环：
 
 ```bash
 .venv/bin/rag-store-seed-client --client-id workbench \

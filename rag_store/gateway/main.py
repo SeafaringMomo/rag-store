@@ -211,14 +211,14 @@ def build_app(settings: Settings | None = None) -> Starlette:
         from rag_store.gateway.access import AccessStore
 
         provider = SimpleOAuthProvider(
-            OAuthStore(oauth_database(settings)),
+            OAuthStore(settings.database(oauth_database(settings))),
             admin_password=settings.admin_password,
             access_ttl=settings.access_token_ttl,
             refresh_ttl=settings.refresh_token_ttl,
             # Consent authenticates a user account; the admin password remains
             # the fallback for a deployment that has not created one yet.
-            access_store=AccessStore(settings.audit_database.with_name(
-                "access.sqlite3")))
+            access_store=AccessStore(settings.database(
+                settings.audit_database.with_name("access.sqlite3"))))
         from pydantic import AnyHttpUrl
 
         issuer = AnyHttpUrl(settings.base_url)

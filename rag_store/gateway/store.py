@@ -4,15 +4,16 @@ Only hashes of tokens are stored: the bearer value is handed to the client once
 and can never be recovered from the database. Authorization codes and pending
 authorizations are single-use and expire.
 
-The gateway keeps its own database, separate from the workbench ledger and the
-audit trail, so token retention can be managed without touching either.
+The gateway keeps its own tables, separate from the workbench ledger and the
+audit trail, so token retention can be managed without touching either. The
+backend is whatever `rag_store.sdk.database` selected: SQLite by default,
+PostgreSQL when `RAG_STORE_DATABASE_URL` is set.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import secrets
-import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -21,6 +22,8 @@ from typing import Any, Iterator
 
 from mcp.server.auth.provider import AccessToken, AuthorizationCode, RefreshToken
 from mcp.shared.auth import OAuthClientInformationFull
+
+from rag_store.sdk.database import Database, as_database
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS oauth_clients (
@@ -94,23 +97,19 @@ def _now_iso() -> str:
 
 
 class OAuthStore:
-    def __init__(self, database: Path):
-        self.database = Path(database)
+    """`database` is a path (SQLite) or a `Database`."""
+
+    def __init__(self, database: Path | Database):
+        self.database = as_database(database)
         self._ready = False
 
     @contextmanager
-    def connection(self) -> Iterator[sqlite3.Connection]:
-        self.database.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.database, timeout=5)
-        conn.row_factory = sqlite3.Row
-        try:
+    def connection(self) -> Iterator[Any]:
+        with self.database.connection() as conn:
             if not self._ready:
-                conn.executescript(_SCHEMA)
+                conn.executescript(self.database.ddl(_SCHEMA))
                 self._ready = True
             yield conn
-            conn.commit()
-        finally:
-            conn.close()
 
     # ------------------------------------------------------------ clients
     def put_client(self, client: OAuthClientInformationFull) -> None:
@@ -338,8 +337,12 @@ class OAuthStore:
     def stats(self) -> dict[str, Any]:
         with self.connection() as conn:
             def count(table: str, where: str = "") -> int:
-                sql = f"SELECT COUNT(*) FROM {table}" + (f" WHERE {where}" if where else "")
-                return int(conn.execute(sql).fetchone()[0])
+                # The column is aliased and read by name: SQLite's row supports
+                # positional access, PostgreSQL's dict row does not, and one
+                # spelling has to work on both.
+                sql = (f"SELECT COUNT(*) AS n FROM {table}"
+                       + (f" WHERE {where}" if where else ""))
+                return int(conn.execute(sql).fetchone()["n"])
             return {
                 "clients": count("oauth_clients"),
                 "active_access_tokens": count("oauth_access_tokens", "revoked=0"),
