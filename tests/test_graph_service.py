@@ -24,6 +24,10 @@ def settings_for(tmp_path: Path, **overrides) -> Settings:
         presign_ttl=900, service_version="test", rest_enabled=True,
         mcp_enabled=False,
         audit_database=tmp_path / "audit.sqlite3",
+        # Pinned empty: `Settings` reads `.env` at import, so a checkout
+        # configured for PostgreSQL would otherwise point the test suite at
+        # the deployment's own database.
+        database_url="", database_schema="ragstore",
         milvus_uri="", milvus_token="", milvus_database="",
         milvus_collection="c", minio_endpoint="", minio_access_key="",
         minio_secret_key="", minio_bucket="b", minio_secure=False,
