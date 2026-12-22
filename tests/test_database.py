@@ -192,7 +192,7 @@ def _seed_sqlite(tmp_path: Path) -> "Settings":
     from rag_store.gateway.access import AccessStore
     from rag_store.gateway.store import OAuthStore
     from rag_store.sdk.audit import AuditLog
-    from tests.test_mcp_rest import settings_for
+    from tests.conftest import settings_for
 
     audit = AuditLog(tmp_path / "audit.sqlite3")
     for index in range(3):

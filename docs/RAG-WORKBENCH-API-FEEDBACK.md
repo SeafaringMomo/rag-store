@@ -4,7 +4,7 @@
 本文件记录收到反馈后的处理结果：每条问题的结论、代码改动、文档改动与验证结果。
 
 - 修复前基线：提交 `eb2d189`
-- 测试：`283 passed`（新增 `tests/test_gateway_device.py` 21 项，`tests/test_mcp_rest.py`
+- 测试：`283 passed`（新增 `tests/test_gateway_device.py` 21 项，`tests/test_rest_object.py`
   新增 6 项 HEAD 回归，`tests/test_graph_service.py` 新增 3 项搜索回归）
 - 验证方式：临时实例（`127.0.0.1:8771`，自带 CA TLS）连接真实 Milvus / MinIO /
   Neo4j 复现并验证，验证后已停止
@@ -84,7 +84,7 @@
 | HEAD 不存在的 key | `404 not_found` |
 | 响应头 | 含 `etag`、`last-modified`、`x-object-bucket`、`x-object-key` |
 
-回归测试（`tests/test_mcp_rest.py`）：
+回归测试（`tests/test_rest_object.py`）：
 
 - `test_head_returns_the_objects_size_not_the_envelope_length`
 - `test_head_does_not_grow_with_the_key_length`
@@ -162,7 +162,7 @@ GET /v1/graph/search?q=Probe&limit=1    -> 200, total=1, truncated=true
 - `test_search_score_is_a_rank_not_a_similarity`
 - `test_search_results_are_ordered_so_a_repeat_call_is_stable`
 
-`tests/test_mcp_rest.py` 的 `FakeGraphStore.search` 同步返回 `truncated`。
+`tests/conftest.py` 的 `FakeGraphStore.search` 同步返回 `truncated`。
 
 ---
 

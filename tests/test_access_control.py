@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_mcp_rest import FakeGraphStore, FakeObjectStore, FakeVectorStore
+from tests.conftest import FakeGraphStore, FakeObjectStore, FakeVectorStore
 
 AUTH = {"Authorization": "Bearer test-token"}
 
@@ -197,7 +197,7 @@ def test_the_dev_token_is_the_owner_in_dev_mode(monkeypatch, tmp_path) -> None:
     from rag_store.gateway.access import AccessStore
     from rag_store.gateway.presentation import PolicyStore
     from rag_store.gateway.ratelimit import SQLiteRateLimiter
-    from tests.test_mcp_rest import (FakeGraphStore, FakeObjectStore, FakeVectorStore,
+    from tests.conftest import (FakeGraphStore, FakeObjectStore, FakeVectorStore,
                                      settings_for)
 
     store = AccessStore(tmp_path / "access.sqlite3")
@@ -725,7 +725,7 @@ def _client_app(monkeypatch, tmp_path, *, auth_mode: str = "oauth", scopes=None)
     import rag_store.sdk.auth as auth
     from rag_store.gateway.access import AccessStore
     from rag_store.gateway.presentation import PolicyStore
-    from tests.test_mcp_rest import settings_for
+    from tests.conftest import settings_for
 
     settings = settings_for(tmp_path, auth_mode=auth_mode)
     store = AccessStore(tmp_path / "access.sqlite3")

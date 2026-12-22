@@ -1017,7 +1017,7 @@ pydantic 定义。
 | `GET /v1/graph/search` | `graph_search` |
 | `DELETE /v1/graph/edges` | `graph_edge_delete` |
 
-REST 是完整的，MCP 是它的适配层。`tests/test_mcp_rest.py::
+REST 是完整的，MCP 是它的适配层。`tests/test_rest_auth.py::
 test_api_document_lists_every_route` 保证新增路由必须同步写进本文档。
 
 ### 6.3 MCP 错误语义

@@ -49,8 +49,8 @@ The repository has its own virtualenv in `.venv` (create with `uv venv --python
 `.venv/bin/python`.
 
 ```bash
-.venv/bin/python -m pytest tests -q              # full suite (~18 s)
-.venv/bin/python -m pytest tests/test_x.py       # one file
+.venv/bin/python -m pytest tests/test_x.py       # one file (after a change)
+.venv/bin/python -m pytest tests -q              # full suite (~25 s)
 .venv/bin/python -m rag_store.gateway.main       # the gateway (or `rag-store`)
 docker build -t rag-store .                      # the deployable artifact
 ```
@@ -176,10 +176,43 @@ implemented quietly:
 
 ## Testing
 
-- Tests live under `tests/`, mirroring the module under test. Add a regression
-  pin for every bug fix.
+### Layout: one file per module, splits when a file outgrows one concern
+
+- Tests live under `tests/`, mirroring the module under test: one file per
+  module, named `test_<module>_<aspect>.py` when a module has more than one
+  aspect worth isolating (e.g. `test_object_service.py`, `test_mcp_object.py`).
+- A file that covers several unrelated concerns is split, not appended to. The
+  split follows the sections the file already has (auth / vector / object /
+  graph / audit), because a reader looking for "the graph tests" should not have
+  to scan 1200 lines of vector tests to find them.
+- Shared fixtures live in a `conftest.py` beside the files that use them, never
+  imported from another test module by path.
+
+### Running: only the tests the change can affect
+
+After a code change, run the file(s) that cover the changed module, not the
+whole suite:
+
+```bash
+.venv/bin/python -m pytest tests/test_vector_service.py -q      # one module
+.venv/bin/python -m pytest tests/test_access_control.py -q      # one aspect
+.venv/bin/python -m pytest tests -q -k "search or radius"       # one behaviour
+```
+
+The full suite (`.venv/bin/python -m pytest tests -q`, ~30 s) is for a change
+that crosses modules, before a commit that will be pushed, or when the narrow
+run passes but you suspect a wider interaction.
+
+- A change to a shared piece — `rag_store/sdk/`, `rag_store/gateway/main.py`,
+  the route wrapper, `settings` — is a cross-module change: run the whole suite.
+- A change to one backend module runs that module's file plus the REST file,
+  since the REST routes are what call it.
+
+### What a test must do
+
 - Contract tests with fakes: the Milvus / MinIO services and the Neo4j driver are
-  stubbed, so the suite needs no live storage.
+  stubbed, so the suite needs no live storage. PostgreSQL cases are skipped
+  without `RAG_STORE_TEST_PG_URL`.
 - `test_api_document_lists_every_route` keeps `docs/API.md` and the
   `/v1` route table in step — a route added to one without the other fails.
 - Every test must assert an observable outcome and must be able to fail.

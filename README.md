@@ -207,8 +207,14 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
 ## 8. 测试
 
 ```bash
-.venv/bin/python -m pytest tests -q      # 进程内契约测试
+.venv/bin/python -m pytest tests -q                        # 全量（约 25 秒）
+.venv/bin/python -m pytest tests/test_rest_vector.py -q    # 只跑改动涉及的
 ```
 
+测试按模块分文件（`tests/test_rest_*.py` 覆盖 `/v1` 各领域，其余与被测模块同名），
+改动后先跑对应文件；跨模块改动或提交前再跑全量。规则见
+[`AGENTS.md`](AGENTS.md) 的 Testing 一节。
+
 测试在驱动边界打桩，不需要运行中的 Milvus / MinIO / Neo4j。TUI 测试使用
-`httpx.MockTransport` 模拟网关，同样不需要真实服务。
+`httpx.MockTransport` 模拟网关，同样不需要真实服务。PostgreSQL 相关用例在未设置
+`RAG_STORE_TEST_PG_URL` 时跳过。
