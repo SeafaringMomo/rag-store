@@ -500,6 +500,39 @@ def _requested_name(request: Request, resource: str,
     return ""
 
 
+def _reject_unknown_query_params(request: Request, allowed: set[str],
+                                 route: str) -> None:
+    """Refuse a query parameter the route does not define.
+
+    The write side already rejects unknown body fields with a message that
+    names them, because a caller that sends `entity_name` and gets 200 assumes
+    it was stored. A read side that silently ignores `order=degree` commits the
+    same error one step earlier: the caller sees results and assumes the order
+    took effect. `?…&foo=bar` therefore answers 422 rather than pretending.
+
+    `allowed` is the route's own parameter list, so a route that grows a
+    parameter must add it here — a deliberate second place, like the API
+    document.
+    """
+    unknown = sorted(set(request.query_params.keys()) - allowed)
+    if unknown:
+        raise RestError(
+            422, "invalid_request",
+            f"unknown query parameter(s): {', '.join(unknown)}. {route} accepts "
+            f"{', '.join(sorted(allowed)) or 'no query parameters'}.",
+            detail={"unknown": unknown, "allowed": sorted(allowed)})
+
+
+def _requested_workspace(request: Request) -> str | None:
+    """The graph workspace this request names, or `None` for the configured one.
+
+    An empty value is the default too: `?workspace=` on a form-built URL must
+    not become a label named "".
+    """
+    raw = request.query_params.get("workspace", "")
+    return raw.strip() or None
+
+
 def _apply_presentation(ctx: RestContext, caller: Caller, response: Response,
                         resource: str | None) -> Response:
     """Hide fields and redact words in a JSON body.
@@ -1033,109 +1066,214 @@ def routes(settings: Settings | None = None) -> list[Route]:
         ]
 
     def graph_routes() -> list[Route]:
+        # Parameter lists, one per route shape. They serve two purposes: the
+        # handler reads exactly these, and `_reject_unknown_query_params`
+        # refuses anything else, so a typo (`order=degree` before it existed)
+        # cannot look like it worked.
+        COMMON = {"database", "workspace"}
+        # The path spellings take the id from the path and nothing else; the
+        # query spellings take it from `?entity_id=`. Accepting both on one
+        # route would leave "which one wins" undefined.
+        ENTITY_PATH = {"database", "workspace"}
+        ENTITY_QUERY = {"entity_id", "database", "workspace"}
+
         async def health_graph(request, c, caller) -> Response:
-            return _json(graph_contracts.GraphHealth.model_validate(c.graph.health()))
+            _reject_unknown_query_params(request, COMMON, "GET /v1/graph/health")
+            return _json(graph_contracts.GraphHealth.model_validate(
+                c.graph.health(
+                    database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                    workspace=_requested_workspace(request))))
+
+        def _entity_request(request, route: str,
+                            extra: set[str] | None = None) -> str:
+            """The entity id and the query-parameter whitelist for one request.
+
+            The path spelling and the query spelling accept different query
+            parameters (`?entity_id=` is only legal on the query spelling), so
+            the whitelist is chosen here, where the form is known, rather than
+            at the route table where it is not. `extra` are the route's own
+            parameters beyond the id and the resource selectors (`depth`,
+            `limit`).
+            """
+            extra = extra or set()
+            if "entity_id" in request.path_params:
+                _reject_unknown_query_params(request, ENTITY_PATH | extra, route)
+                return _entity_id_from_path(request)
+            _reject_unknown_query_params(request, ENTITY_QUERY | extra, route)
+            return _entity_id_from_query(request)
+
+        def _entity_id_from_path(request) -> str:
+            return validation.entity_id(request.path_params.get("entity_id", ""))
+
+        def _entity_id_from_query(request) -> str:
+            """The id as a query parameter.
+
+            Two spellings exist because an entity id may contain `/` (LightRAG
+            derives ids from document names): `/v1/graph/nodes/Docs/Features.Md`
+            reads as a longer route, and a percent-encoded slash is decoded
+            before routing, so the path form cannot carry those ids. The query
+            form can, and the path form stays for ids without a slash.
+            """
+            raw = request.query_params.get("entity_id", "")
+            if not raw:
+                raise RestError(400, "invalid_request",
+                                "entity_id is required as a query parameter")
+            return validation.entity_id(raw)
 
         async def node_get(request, c, caller) -> Response:
-            entity_id = validation.entity_id(request.path_params["entity_id"])
+            entity_id = _entity_request(request, "GET /v1/graph/node")
             node = c.graph.get_node(
-                entity_id, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                entity_id, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=_requested_workspace(request))
             if node is None:
                 raise RestError(404, "not_found",
                                 f"no node with entity_id {entity_id!r}")
             return _json(graph_contracts.GraphNode.model_validate(node))
 
         async def nodes_list(request, c, caller) -> Response:
+            _reject_unknown_query_params(
+                request, {"entity_type", "limit", "cursor", "order",
+                          "database", "workspace"},
+                "GET /v1/graph/nodes")
+            order = request.query_params.get("order", "entity_id")
+            if order not in {"entity_id", "degree"}:
+                raise RestError(422, "invalid_request",
+                                f"order must be 'entity_id' or 'degree', not {order!r}")
             payload = c.graph.list_nodes(
                 entity_type=request.query_params.get("entity_type", ""),
                 limit=validation.bounded_limit(
                     int(request.query_params.get("limit", 100))),
                 cursor=request.query_params.get("cursor", ""),
-                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=_requested_workspace(request),
+                order=order)
             return _json(graph_contracts.GraphNodeList.model_validate(payload))
 
         async def edges_list(request, c, caller) -> Response:
+            _reject_unknown_query_params(
+                request, {"limit", "cursor", "database", "workspace"},
+                "GET /v1/graph/edges")
             payload = c.graph.list_edges(
                 limit=validation.bounded_limit(
                     int(request.query_params.get("limit", 100))),
                 cursor=request.query_params.get("cursor", ""),
-                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=_requested_workspace(request))
             return _json(graph_contracts.GraphEdgeList.model_validate(payload))
 
         async def neighbors(request, c, caller) -> Response:
-            entity_id = validation.entity_id(request.path_params["entity_id"])
+            entity_id = _entity_request(request, "GET /v1/graph/node/neighbors",
+                                        {"limit"})
             payload = c.graph.neighbors(
                 entity_id, limit=validation.bounded_limit(
                     int(request.query_params.get("limit", 100))),
-                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=_requested_workspace(request))
             return _json(graph_contracts.NeighborList.model_validate(payload))
 
         async def subgraph(request, c, caller) -> Response:
-            entity_id = validation.entity_id(request.path_params["entity_id"])
+            entity_id = _entity_request(request, "GET /v1/graph/node/subgraph",
+                                        {"depth", "limit"})
             depth = validation.bounded_depth(int(request.query_params.get("depth", 1)))
             limit = validation.bounded_limit(
                 int(request.query_params.get("limit", 200)), maximum=1000)
             payload = c.graph.subgraph(entity_id, depth=depth, limit=limit,
-                                        database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                                        database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                                        workspace=_requested_workspace(request))
             return _json(graph_contracts.GraphSubgraph.model_validate(payload))
 
         async def search(request, c, caller) -> Response:
+            _reject_unknown_query_params(
+                request, {"q", "limit", "database", "workspace"},
+                "GET /v1/graph/search")
             query = validation.non_empty_text(
                 request.query_params.get("q", ""), "q", 512)
             limit = validation.bounded_limit(
                 int(request.query_params.get("limit", 20)), maximum=100)
-            payload = c.graph.search(query, limit=limit, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+            payload = c.graph.search(
+                query, limit=limit,
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=_requested_workspace(request))
             return _json(graph_contracts.GraphSearchResult.model_validate(payload))
 
         async def nodes_upsert(request, c, caller) -> Response:
+            _reject_unknown_query_params(request, COMMON, "POST /v1/graph/nodes")
             body: GraphNodesWrite = await _body(request, GraphNodesWrite)
             parsed = [graph_contracts.NodeUpsert.model_validate(n).model_dump()
                       for n in body.nodes]
-            written = c.graph.upsert_nodes(parsed, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+            workspace = _requested_workspace(request)
+            written = c.graph.upsert_nodes(
+                parsed, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=workspace)
             return _json(graph_contracts.GraphWriteResult(
-                workspace=c.settings.graph_workspace, nodes_written=written))
+                workspace=c.graph.label_for(workspace), nodes_written=written))
 
         async def edges_upsert(request, c, caller) -> Response:
+            _reject_unknown_query_params(request, COMMON, "POST /v1/graph/edges")
             body: GraphEdgesWrite = await _body(request, GraphEdgesWrite)
             parsed = [graph_contracts.EdgeUpsert.model_validate(e).model_dump()
                       for e in body.edges]
-            written = c.graph.upsert_edges(parsed, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+            workspace = _requested_workspace(request)
+            written = c.graph.upsert_edges(
+                parsed, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=workspace)
             return _json(graph_contracts.GraphWriteResult(
-                workspace=c.settings.graph_workspace, edges_written=written))
+                workspace=c.graph.label_for(workspace), edges_written=written))
 
         async def edge_delete(request, c, caller) -> Response:
             # Undirected now, so the pair names one relationship from either
             # end. Query parameters rather than a path: an entity_id may contain
             # '/', which a path segment cannot carry unambiguously.
+            _reject_unknown_query_params(
+                request, {"source", "target", "database", "workspace"},
+                "DELETE /v1/graph/edges")
             source = validation.entity_id(request.query_params.get("source", ""))
             target = validation.entity_id(request.query_params.get("target", ""))
+            workspace = _requested_workspace(request)
             removed = c.graph.delete_edge(
                 source, target,
-                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=workspace)
             return _json(graph_contracts.GraphDeleteResult(
-                workspace=c.settings.graph_workspace, removed=removed))
+                workspace=c.graph.label_for(workspace), removed=removed))
 
         async def node_delete(request, c, caller) -> Response:
-            entity_id = validation.entity_id(request.path_params["entity_id"])
-            removed = c.graph.delete_node(entity_id, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+            entity_id = _entity_request(request, "DELETE /v1/graph/node")
+            workspace = _requested_workspace(request)
+            removed = c.graph.delete_node(
+                entity_id,
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=workspace)
             return _json(graph_contracts.GraphDeleteResult(
-                workspace=c.settings.graph_workspace, removed=removed))
+                workspace=c.graph.label_for(workspace), removed=removed))
 
         return [
             _route("/graph/health", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "health", health_graph),
+            # The query-parameter spellings come first. `/graph/node` is a
+            # distinct literal path, so order does not matter for routing, but
+            # keeping the pair together makes the reason obvious: an entity id
+            # containing `/` cannot be a path segment.
+            _route("/graph/node", ["GET"], SCOPE_READ, SERVER_GRAPH,
+                   "graph_node_get", node_get, resource=RESOURCE_NEO4J_DB),
+            _route("/graph/node", ["DELETE"], SCOPE_WRITE, SERVER_GRAPH,
+                   "graph_node_delete", node_delete, resource=RESOURCE_NEO4J_DB),
+            _route("/graph/node/neighbors", ["GET"], SCOPE_READ,
+                   SERVER_GRAPH, "graph_neighbors", neighbors, resource=RESOURCE_NEO4J_DB),
+            _route("/graph/node/subgraph", ["GET"], SCOPE_READ,
+                   SERVER_GRAPH, "graph_subgraph", subgraph, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "graph_nodes_list", nodes_list, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes", ["POST"], SCOPE_WRITE, SERVER_GRAPH,
                    "graph_nodes_upsert", nodes_upsert, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}", ["GET"], SCOPE_READ, SERVER_GRAPH,
-                   "graph_node_get", node_get, resource=RESOURCE_NEO4J_DB),
+                   "graph_node_get_path", node_get, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}", ["DELETE"], SCOPE_WRITE, SERVER_GRAPH,
-                   "graph_node_delete", node_delete, resource=RESOURCE_NEO4J_DB),
+                   "graph_node_delete_path", node_delete, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}/neighbors", ["GET"], SCOPE_READ,
-                   SERVER_GRAPH, "graph_neighbors", neighbors, resource=RESOURCE_NEO4J_DB),
+                   SERVER_GRAPH, "graph_neighbors_path", neighbors, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}/subgraph", ["GET"], SCOPE_READ,
-                   SERVER_GRAPH, "graph_subgraph", subgraph, resource=RESOURCE_NEO4J_DB),
+                   SERVER_GRAPH, "graph_subgraph_path", subgraph, resource=RESOURCE_NEO4J_DB),
             _route("/graph/edges", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "graph_edges_list", edges_list, resource=RESOURCE_NEO4J_DB),
             _route("/graph/edges", ["POST"], SCOPE_WRITE, SERVER_GRAPH,
@@ -1548,26 +1686,63 @@ def openapi(settings: Settings | None = None) -> dict:
                      "security": [{"bearer": []}], "requestBody": body(GraphNodesWrite),
                      "responses": {"200": ok(graph_contracts.GraphWriteResult),
                                    **errors}}},
-        "/v1/graph/nodes/{entity_id}": {
+        # The query-parameter spelling is the one an entity id containing `/`
+        # needs; the path spelling is kept for ids without one. Both are
+        # documented because a generated client should see both.
+        "/v1/graph/node": {
             "get": {"operationId": "graph_node_get", "summary": "One entity",
+                    "security": [{"bearer": []}],
+                    "parameters": [_query_param("entity_id", required=True)],
+                    "responses": {"200": ok(graph_contracts.GraphNode),
+                                  "404": err, **errors}},
+            "delete": {"operationId": "graph_node_delete",
+                       "summary": "Delete an entity and its edges",
+                       "security": [{"bearer": []}],
+                       "parameters": [_query_param("entity_id", required=True)],
+                       "responses": {"200": ok(graph_contracts.GraphDeleteResult),
+                                     **errors}}},
+        "/v1/graph/node/neighbors": {
+            "get": {"operationId": "graph_neighbors",
+                    "summary": "Relationships touching an entity, with direction",
+                    "security": [{"bearer": []}],
+                    "parameters": [_query_param("entity_id", required=True),
+                                   {"name": "limit", "in": "query",
+                                    "schema": {"type": "integer", "default": 100}}],
+                    "responses": {"200": ok(graph_contracts.NeighborList), **errors}}},
+        "/v1/graph/node/subgraph": {
+            "get": {"operationId": "graph_subgraph",
+                    "summary": "An entity and everything within N hops",
+                    "security": [{"bearer": []}],
+                    "parameters": [_query_param("entity_id", required=True),
+                                   _query_param("depth", schema={"type": "integer",
+                                                                 "default": 1,
+                                                                 "maximum": 3}),
+                                   {"name": "limit", "in": "query",
+                                    "schema": {"type": "integer", "default": 200,
+                                               "maximum": 1000}}],
+                    "responses": {"200": ok(graph_contracts.GraphSubgraph), **errors}}},
+        "/v1/graph/nodes/{entity_id}": {
+            "get": {"operationId": "graph_node_get_path", "summary": "One entity",
+                    "description": "Path spelling; use /v1/graph/node for an id "
+                                   "containing '/'.",
                     "security": [{"bearer": []}],
                     "parameters": [_path_param("entity_id")],
                     "responses": {"200": ok(graph_contracts.GraphNode),
                                   "404": err, **errors}},
-            "delete": {"operationId": "graph_node_delete",
+            "delete": {"operationId": "graph_node_delete_path",
                        "summary": "Delete an entity and its edges",
                        "security": [{"bearer": []}],
                        "parameters": [_path_param("entity_id")],
                        "responses": {"200": ok(graph_contracts.GraphDeleteResult),
                                      **errors}}},
         "/v1/graph/nodes/{entity_id}/neighbors": {
-            "get": {"operationId": "graph_neighbors",
+            "get": {"operationId": "graph_neighbors_path",
                     "summary": "Relationships touching an entity, with direction",
                     "security": [{"bearer": []}],
                     "parameters": [_path_param("entity_id")],
                     "responses": {"200": ok(graph_contracts.NeighborList), **errors}}},
         "/v1/graph/nodes/{entity_id}/subgraph": {
-            "get": {"operationId": "graph_subgraph",
+            "get": {"operationId": "graph_subgraph_path",
                     "summary": "An entity and everything within N hops",
                     "security": [{"bearer": []}],
                     "parameters": [_path_param("entity_id")],
@@ -1688,6 +1863,12 @@ def openapi(settings: Settings | None = None) -> dict:
 
 def _path_param(name: str) -> dict:
     return {"name": name, "in": "path", "required": True, "schema": {"type": "string"}}
+
+
+def _query_param(name: str, *, required: bool = False,
+                 schema: dict | None = None) -> dict:
+    return {"name": name, "in": "query", "required": required,
+            "schema": schema or {"type": "string"}}
 
 
 def _bucket_param() -> dict:

@@ -168,65 +168,87 @@ class FakeObjectStore:
 
 
 class FakeGraphStore:
-    """Stands in for Neo4j: the REST layer is what these tests pin."""
+    """Stands in for Neo4j: the REST layer is what these tests pin.
+
+    `workspace` is modelled as a label on each node rather than a separate
+    store per label, because the REST tests that matter are about the parameter
+    reaching the store and the response naming the label it answered for.
+    """
 
     def __init__(self) -> None:
         self.nodes: dict[str, dict] = {}
         self.edges: list[dict] = []
+        # Which workspace the last call asked for, so a test can assert the
+        # request parameter reached the store instead of the configured default.
+        self.last_workspace: str | None = None
 
-    def health(self) -> dict:
+    def label_for(self, workspace=None) -> str:
+        return workspace or "base"
+
+    def health(self, *, database=None, workspace=None) -> dict:
+        self.last_workspace = self.label_for(workspace)
         return {"status": "connected", "uri": "bolt://fake:7687", "database": "neo4j",
-                "workspace": "base", "node_count": len(self.nodes),
-                "edge_count": len(self.edges), "error": None}
+                "workspace": self.label_for(workspace), "node_count": len(self.nodes),
+                "edge_count": len(self.edges), "workspaces": ["base"], "error": None}
 
-    def get_node(self, entity_id, *, database=None):
+    def get_node(self, entity_id, *, database=None, workspace=None):
         return self.nodes.get(entity_id)
 
-    def list_nodes(self, entity_type="", limit=100, cursor="", database=None):
+    def list_nodes(self, entity_type="", limit=100, cursor="", database=None,
+                   workspace=None, order="entity_id"):
         items = sorted(self.nodes.values(), key=lambda n: n["entity_id"])
         if entity_type:
             items = [n for n in items if n.get("entity_type") == entity_type]
-        if cursor:
+        if order == "degree":
+            degree = {}
+            for edge in self.edges:
+                for end in (edge["source"], edge["target"]):
+                    degree[end] = degree.get(end, 0) + 1
+            items = sorted(items, key=lambda n: (-degree.get(n["entity_id"], 0),
+                                                 n["entity_id"]))
+        elif cursor:
             items = [n for n in items if n["entity_id"] > cursor]
         page = items[:limit]
-        return {"workspace": "base", "count": len(page),
-                "truncated": len(items) > limit, "next_cursor": None,
+        return {"workspace": self.label_for(workspace), "count": len(page),
+                "truncated": len(items) > limit,
+                "next_cursor": None if order == "degree" else None,
                 "nodes": page}
 
-    def list_edges(self, limit=100, cursor="", database=None):
+    def list_edges(self, limit=100, cursor="", database=None, workspace=None):
         page = self.edges[:limit]
-        return {"workspace": "base", "count": len(page),
+        return {"workspace": self.label_for(workspace), "count": len(page),
                 "truncated": len(self.edges) > limit, "next_cursor": None,
                 "edges": page}
 
-    def neighbors(self, entity_id, *, limit=100, database=None):
+    def neighbors(self, entity_id, *, limit=100, database=None, workspace=None):
         out = [{"neighbor": e["target"] if e["source"] == entity_id else e["source"],
                 "direction": "out" if e["source"] == entity_id else "in",
                 "edge": e}
                for e in self.edges if entity_id in (e["source"], e["target"])][:limit]
-        return {"workspace": "base", "entity_id": entity_id, "count": len(out),
-                "truncated": False, "neighbors": out}
+        return {"workspace": self.label_for(workspace), "entity_id": entity_id,
+                "count": len(out), "truncated": False, "neighbors": out}
 
-    def subgraph(self, entity_id, *, depth=1, limit=200, database=None):
+    def subgraph(self, entity_id, *, depth=1, limit=200, database=None,
+                 workspace=None):
         neighbor_ids = {e["target"] if e["source"] == entity_id else e["source"]
                         for e in self.edges if entity_id in (e["source"], e["target"])}
         nodes = [self.nodes[i] for i in ({entity_id} | neighbor_ids) if i in self.nodes]
         edges = [e for e in self.edges
                  if e["source"] in {n["entity_id"] for n in nodes}
                  and e["target"] in {n["entity_id"] for n in nodes}]
-        return {"workspace": "base", "entity_id": entity_id, "depth": depth,
-                "nodes": nodes, "edges": edges, "truncated": False}
+        return {"workspace": self.label_for(workspace), "entity_id": entity_id,
+                "depth": depth, "nodes": nodes, "edges": edges, "truncated": False}
 
-    def search(self, query, *, limit=20, database=None):
+    def search(self, query, *, limit=20, database=None, workspace=None):
         hits = [{"entity_id": n["entity_id"], "score": 1.0,
                  "entity_type": n.get("entity_type", ""),
                  "description": n.get("description", "")}
                 for n in self.nodes.values()
                 if query.lower() in n["entity_id"].lower()][:limit]
-        return {"workspace": "base", "query": query, "total": len(hits),
-                "truncated": False, "hits": hits}
+        return {"workspace": self.label_for(workspace), "query": query,
+                "total": len(hits), "truncated": False, "hits": hits}
 
-    def upsert_nodes(self, nodes, *, database=None):
+    def upsert_nodes(self, nodes, *, database=None, workspace=None):
         for node in nodes:
             existing = self.nodes.get(node["entity_id"], {})
             merged = {**existing, **node}
@@ -234,17 +256,17 @@ class FakeGraphStore:
             self.nodes[node["entity_id"]] = merged
         return len(nodes)
 
-    def upsert_edges(self, edges, *, database=None):
+    def upsert_edges(self, edges, *, database=None, workspace=None):
         self.edges.extend(edges)
         return len(edges)
 
-    def delete_node(self, entity_id, *, database=None):
+    def delete_node(self, entity_id, *, database=None, workspace=None):
         existed = self.nodes.pop(entity_id, None) is not None
         self.edges = [e for e in self.edges
                       if entity_id not in (e["source"], e["target"])]
         return 1 if existed else 0
 
-    def delete_edge(self, source, target, *, database=None):
+    def delete_edge(self, source, target, *, database=None, workspace=None):
         # Undirected, like the real store: the pair is one relationship from
         # either end.
         pair = {source, target}

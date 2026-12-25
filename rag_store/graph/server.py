@@ -82,15 +82,22 @@ def build_server(settings: Settings | None = None,
     # ------------------------------------------------------------- read
     @server.tool()
     def health() -> contracts.GraphHealth:
-        """Connectivity plus node and edge counts for the configured workspace."""
+        """Connectivity plus node and edge counts for the configured workspace.
+
+        Both counts are scoped to that workspace; `workspaces` lists the labels
+        this database holds, which is how a caller notices that the label it
+        writes with is not the one the gateway defaults to.
+        """
         return validation.validate_output(contracts.GraphHealth, store.health(),
                                           server=SERVER_NAME, tool="health")
 
     @server.tool()
-    def graph_node_get(entity_id: str) -> contracts.GraphNode:
+    def graph_node_get(entity_id: str,
+                       workspace: str | None = None) -> contracts.GraphNode:
         """One entity by its `entity_id`."""
         try:
-            node = store.get_node(validation.entity_id(entity_id))
+            node = store.get_node(validation.entity_id(entity_id),
+                                  workspace=workspace)
             if node is None:
                 raise ToolError(f"no node with entity_id {entity_id!r}")
             return validation.validate_output(contracts.GraphNode, node,
@@ -100,105 +107,121 @@ def build_server(settings: Settings | None = None,
 
     @server.tool()
     def graph_nodes_list(entity_type: str = "", limit: int = 100,
-                         cursor: str = "") -> contracts.GraphNodeList:
-        """A page of entities, ordered by `entity_id`.
+                         cursor: str = "",
+                         order: str = "entity_id",
+                         workspace: str | None = None) -> contracts.GraphNodeList:
+        """A page of entities.
 
-        Pass `next_cursor` from the previous page to continue.
+        `order="entity_id"` (default) pages with `next_cursor`;
+        `order="degree"` lists the most connected first and returns no cursor.
         """
         try:
             payload = store.list_nodes(entity_type=entity_type,
                                        limit=validation.bounded_limit(limit),
-                                       cursor=cursor)
+                                       cursor=cursor, order=order,
+                                       workspace=workspace)
             return contracts.GraphNodeList.model_validate(payload)
         except Exception as exc:
             raise _fail(exc) from exc
 
     @server.tool()
-    def graph_edges_list(limit: int = 100, cursor: str = "") -> contracts.GraphEdgeList:
+    def graph_edges_list(limit: int = 100, cursor: str = "",
+                         workspace: str | None = None) -> contracts.GraphEdgeList:
         """A page of `:DIRECTED` relationships."""
         try:
-            payload = store.list_edges(limit=validation.bounded_limit(limit), cursor=cursor)
+            payload = store.list_edges(limit=validation.bounded_limit(limit),
+                                       cursor=cursor, workspace=workspace)
             return contracts.GraphEdgeList.model_validate(payload)
         except Exception as exc:
             raise _fail(exc) from exc
 
     @server.tool()
-    def graph_neighbors(entity_id: str,
-                        limit: int = 100) -> contracts.NeighborList:
+    def graph_neighbors(entity_id: str, limit: int = 100,
+                        workspace: str | None = None) -> contracts.NeighborList:
         """Every relationship touching an entity, with its direction."""
         try:
             payload = store.neighbors(validation.entity_id(entity_id),
-                                      limit=validation.bounded_limit(limit))
+                                      limit=validation.bounded_limit(limit),
+                                      workspace=workspace)
             return contracts.NeighborList.model_validate(payload)
         except Exception as exc:
             raise _fail(exc) from exc
 
     @server.tool()
-    def graph_subgraph(entity_id: str, depth: int = 1,
-                       limit: int = 200) -> contracts.GraphSubgraph:
+    def graph_subgraph(entity_id: str, depth: int = 1, limit: int = 200,
+                       workspace: str | None = None) -> contracts.GraphSubgraph:
         """An entity and everything within `depth` hops, with the edges between."""
         try:
             payload = store.subgraph(validation.entity_id(entity_id),
                                      depth=validation.bounded_depth(depth),
-                                     limit=validation.bounded_limit(limit, maximum=1000))
+                                     limit=validation.bounded_limit(limit, maximum=1000),
+                                     workspace=workspace)
             return contracts.GraphSubgraph.model_validate(payload)
         except Exception as exc:
             raise _fail(exc) from exc
 
     @server.tool()
-    def graph_search(query: str, limit: int = 20) -> contracts.GraphSearchResult:
+    def graph_search(query: str, limit: int = 20,
+                     workspace: str | None = None) -> contracts.GraphSearchResult:
         """Entities whose id or description contains `query` (case-insensitive)."""
         try:
             text = validation.non_empty_text(query, "query", 512)
-            payload = store.search(text, limit=validation.bounded_limit(limit, maximum=100))
+            payload = store.search(text, limit=validation.bounded_limit(limit, maximum=100),
+                                   workspace=workspace)
             return contracts.GraphSearchResult.model_validate(payload)
         except Exception as exc:
             raise _fail(exc) from exc
 
     # ------------------------------------------------------------ write
     @server.tool()
-    def graph_nodes_upsert(nodes: list[dict]) -> contracts.GraphWriteResult:
+    def graph_nodes_upsert(nodes: list[dict],
+                           workspace: str | None = None) -> contracts.GraphWriteResult:
         """Merge entities by `entity_id`; unknown properties are preserved."""
         try:
             if not nodes:
                 raise validation.ValidationFailure("nodes must not be empty")
             parsed = [contracts.NodeUpsert.model_validate(n).model_dump() for n in nodes]
-            written = store.upsert_nodes(parsed)
+            written = store.upsert_nodes(parsed, workspace=workspace)
             return contracts.GraphWriteResult(
-                workspace=settings.graph_workspace, nodes_written=written)
+                workspace=store.label_for(workspace), nodes_written=written)
         except Exception as exc:
             raise _fail(exc) from exc
 
     @server.tool()
-    def graph_edges_upsert(edges: list[dict]) -> contracts.GraphWriteResult:
+    def graph_edges_upsert(edges: list[dict],
+                           workspace: str | None = None) -> contracts.GraphWriteResult:
         """Merge `:DIRECTED` relations; both endpoints must already exist."""
         try:
             if not edges:
                 raise validation.ValidationFailure("edges must not be empty")
             parsed = [contracts.EdgeUpsert.model_validate(e).model_dump() for e in edges]
-            written = store.upsert_edges(parsed)
+            written = store.upsert_edges(parsed, workspace=workspace)
             return contracts.GraphWriteResult(
-                workspace=settings.graph_workspace, edges_written=written)
+                workspace=store.label_for(workspace), edges_written=written)
         except Exception as exc:
             raise _fail(exc) from exc
 
     @server.tool()
-    def graph_node_delete(entity_id: str) -> contracts.GraphDeleteResult:
+    def graph_node_delete(entity_id: str,
+                          workspace: str | None = None) -> contracts.GraphDeleteResult:
         """Delete an entity and its edges."""
         try:
-            removed = store.delete_node(validation.entity_id(entity_id))
-            return contracts.GraphDeleteResult(workspace=settings.graph_workspace,
+            removed = store.delete_node(validation.entity_id(entity_id),
+                                        workspace=workspace)
+            return contracts.GraphDeleteResult(workspace=store.label_for(workspace),
                                                removed=removed)
         except Exception as exc:
             raise _fail(exc) from exc
 
     @server.tool()
-    def graph_edge_delete(source: str, target: str) -> contracts.GraphDeleteResult:
+    def graph_edge_delete(source: str, target: str,
+                          workspace: str | None = None) -> contracts.GraphDeleteResult:
         """Delete the relation from `source` to `target`."""
         try:
             removed = store.delete_edge(validation.entity_id(source),
-                                        validation.entity_id(target))
-            return contracts.GraphDeleteResult(workspace=settings.graph_workspace,
+                                        validation.entity_id(target),
+                                        workspace=workspace)
+            return contracts.GraphDeleteResult(workspace=store.label_for(workspace),
                                                removed=removed)
         except Exception as exc:
             raise _fail(exc) from exc

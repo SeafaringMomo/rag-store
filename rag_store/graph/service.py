@@ -82,27 +82,64 @@ class GraphStore:
 
     @property
     def label(self) -> str:
-        """The workspace label, backtick-escaped for use in a query."""
-        return _escape_label(self.settings.graph_workspace)
+        """The configured workspace label, backtick-escaped."""
+        return self._label(None)
+
+    def _label(self, workspace: str | None) -> str:
+        """The workspace label for one call, backtick-escaped.
+
+        `workspace` is a request parameter (`?workspace=`), so it reaches Cypher
+        as a label — the one identifier position with no bind parameters. It is
+        escaped the same way the configured name is; a caller cannot break out
+        of the backticks.
+
+        An unset `workspace` means the configured one. A request may only pick
+        a label *inside the Neo4j database it was granted*; the database is the
+        isolation unit (see `docs/权限说明.md` §6.2), so this does not widen a
+        grant — it stops the gateway from hiding labels the grant already
+        covers.
+        """
+        name = (workspace or "").strip() or self.settings.graph_workspace
+        return _escape_label(name)
+
+    def label_for(self, workspace: str | None) -> str:
+        """The effective workspace name (unescaped) for one call."""
+        return (workspace or "").strip() or self.settings.graph_workspace
 
     # ------------------------------------------------------------ health
-    def health(self, *, database: str | None = None) -> dict:
+    def health(self, *, database: str | None = None,
+               workspace: str | None = None) -> dict:
+        name = self.label_for(workspace)
         base = {"uri": self.settings.neo4j_uri or "",
                 "database": database or self.settings.neo4j_database,
-                "workspace": self.settings.graph_workspace}
+                "workspace": name}
         if not self.settings.neo4j_uri:
             return {"status": "error", "error": "NEO4J_URI is not configured", **base}
-        label = self.label
+        label = self._label(workspace)
         try:
             with self._session(database) as session:
+                # Both counts are inside the workspace label. The edge count
+                # used to match `()-[r:DIRECTED]-()` across the whole database,
+                # so it read 293 where this workspace held 1: a page deciding
+                # "is there a graph?" on `edge_count > 0` was answering for a
+                # different graph. `WHERE a <> b` drops self-loops, matching
+                # `list_edges`; `count(DISTINCT r)` collapses the undirected
+                # mirror row, which `OPTIONAL MATCH` keeps at 0 for an empty
+                # workspace instead of returning no row.
                 record = session.run(
                     f"MATCH (n:`{label}`) WITH count(n) AS nodes "
-                    f"MATCH ()-[r:DIRECTED]-() RETURN nodes, count(DISTINCT r) AS edges"
+                    f"OPTIONAL MATCH (a:`{label}`)-[r:DIRECTED]-(b:`{label}`) "
+                    f"WHERE a <> b "
+                    f"RETURN nodes, count(DISTINCT r) AS edges"
                 ).single()
                 nodes = int(record["nodes"]) if record else 0
                 edges = int(record["edges"]) if record else 0
+                # The labels this connection can see. Neo4j's `db.labels()` is
+                # per database, which is exactly the scope of one grant.
+                workspaces = sorted(row[0] for row in
+                                    session.run("CALL db.labels() YIELD label RETURN label"))
             return {"status": "connected", "node_count": nodes,
-                    "edge_count": edges, **base}
+                    "edge_count": edges, "workspaces": workspaces, **base}
         except (ServiceUnavailable, AuthError, Neo4jError, OSError) as exc:
             # Reported, not raised: /health must answer even when the graph is
             # down, so the caller sees which backend is the broken one.
@@ -139,8 +176,9 @@ class GraphStore:
         return payload
 
     def get_node(self, entity_id: str, *,
-                 database: str | None = None) -> dict | None:
-        label = self.label
+                 database: str | None = None,
+                 workspace: str | None = None) -> dict | None:
+        label = self._label(workspace)
         try:
             with self._session(database) as session:
                 record = session.run(
@@ -151,14 +189,28 @@ class GraphStore:
             raise GraphStoreError(f"Neo4j get_node failed for {entity_id}: {exc}") from exc
 
     def list_nodes(self, *, entity_type: str = "", limit: int = 100,
-                   cursor: str = "", database: str | None = None) -> dict:
-        """A page of nodes, ordered by `entity_id`.
+                   cursor: str = "", database: str | None = None,
+                   workspace: str | None = None,
+                   order: str = "entity_id") -> dict:
+        """A page of nodes, ordered by `entity_id` (or by degree, descending).
 
         Cursor pagination rather than `SKIP`: `SKIP n` walks n rows per page
         and degrades as the graph grows, while an `entity_id > $after` bound
         uses the index LightRAG creates.
+
+        `order="degree"` answers "which entities appear most", the first screen
+        of a graph view. Degree ordering cannot use `entity_id > $after` as its
+        cursor without walking every node (a node's degree is not part of that
+        index), so it is a bounded single page: `truncated` says whether more
+        exist, and `next_cursor` is `None` — an honest "no cursor" beats one
+        that silently pages over a different order.
         """
-        label = self.label
+        label = self._label(workspace)
+        name = self.label_for(workspace)
+        if order == "degree":
+            return self._list_nodes_by_degree(
+                label=label, name=name, entity_type=entity_type,
+                limit=limit, database=database)
         where = ["n.entity_id > $after"] if cursor else []
         params: dict[str, Any] = {"limit": limit + 1, "after": cursor}
         if entity_type:
@@ -174,19 +226,47 @@ class GraphStore:
             raise GraphStoreError(f"Neo4j list_nodes failed: {exc}") from exc
         truncated = len(nodes) > limit
         nodes = nodes[:limit]
-        return {"workspace": self.settings.graph_workspace, "count": len(nodes),
+        return {"workspace": name, "count": len(nodes),
                 "truncated": truncated, "nodes": nodes,
                 "next_cursor": nodes[-1]["entity_id"] if truncated and nodes else None}
 
+    def _list_nodes_by_degree(self, *, label: str, name: str, entity_type: str,
+                              limit: int, database: str | None) -> dict:
+        """Nodes ordered by how many relationships touch them, descending.
+
+        The match is scoped into the workspace on both ends (`(n)-[r]-(m:
+        label)`), which also keeps a cross-workspace edge out of the count: an
+        entity's degree here is the degree a reader of this workspace can see.
+        """
+        where = "WHERE n.entity_type = $entity_type " if entity_type else ""
+        params: dict[str, Any] = {"limit": limit + 1}
+        if entity_type:
+            params["entity_type"] = entity_type
+        query = (f"MATCH (n:`{label}`) {where}"
+                 f"OPTIONAL MATCH (n)-[r:DIRECTED]-(m:`{label}`) "
+                 f"WITH n, count(DISTINCT r) AS degree "
+                 f"RETURN n ORDER BY degree DESC, n.entity_id ASC LIMIT $limit")
+        try:
+            with self._session(database) as session:
+                nodes = [self._node_payload(r["n"]) for r in session.run(query, **params)]
+        except Neo4jError as exc:
+            raise GraphStoreError(f"Neo4j list_nodes(by degree) failed: {exc}") from exc
+        truncated = len(nodes) > limit
+        nodes = nodes[:limit]
+        return {"workspace": name, "count": len(nodes),
+                "truncated": truncated, "nodes": nodes, "next_cursor": None}
+
     def list_edges(self, *, limit: int = 100, cursor: str = "",
-                   database: str | None = None) -> dict:
+                   database: str | None = None,
+                   workspace: str | None = None) -> dict:
         """A page of relationships, ordered by `(source, target)`.
 
         The cursor is `"<source>\\x1f<target>"`, the pair rather than one id,
         because ordering is on the pair: a source with many outgoing edges
         spans several pages and resuming at the source alone would repeat them.
         """
-        label = self.label
+        label = self._label(workspace)
+        name = self.label_for(workspace)
         params: dict[str, Any] = {"limit": limit + 1}
         # Edges are undirected (LightRAG's contract), so the pattern is too. An
         # undirected match yields every relationship twice — once per
@@ -236,18 +316,26 @@ class GraphStore:
             edges.append(payload)
         next_cursor = (f"{rows[-1]['lo']}\x1f{rows[-1]['hi']}"
                        if truncated and rows else None)
-        return {"workspace": self.settings.graph_workspace, "count": len(edges),
+        return {"workspace": name, "count": len(edges),
                 "truncated": truncated, "edges": edges, "next_cursor": next_cursor}
 
     def neighbors(self, entity_id: str, *, limit: int = 100,
-                  database: str | None = None) -> dict:
+                  database: str | None = None,
+                  workspace: str | None = None) -> dict:
         """Every relationship touching `entity_id`, either direction."""
-        label = self.label
+        label = self._label(workspace)
+        name = self.label_for(workspace)
         # Undirected (LightRAG's contract). The writer's original direction is
         # stored on the relationship, so it is reported when present; a
         # relationship without those props is the same from both ends, hence
         # "both".
-        query = (f"MATCH (n:`{label}` {{entity_id: $entity_id}})-[r:DIRECTED]-(m) "
+        #
+        # Both ends are labelled. Leaving the far end unlabelled let a traversal
+        # walk into another workspace that shares the database and report its
+        # entity as a neighbour — the one read that ignored the workspace
+        # boundary the rest of the module keeps.
+        query = (f"MATCH (n:`{label}` {{entity_id: $entity_id}})"
+                 f"-[r:DIRECTED]-(m:`{label}`) "
                  f"RETURN n.entity_id AS center, m.entity_id AS neighbor, r, "
                  f"coalesce(r.source, n.entity_id) AS source, "
                  f"coalesce(r.target, m.entity_id) AS target "
@@ -277,19 +365,23 @@ class GraphStore:
                          else "in" if row["target"] == entity_id else "both")
             out.append({"neighbor": row["neighbor"], "direction": direction,
                         "edge": edge})
-        return {"workspace": self.settings.graph_workspace, "entity_id": entity_id,
+        return {"workspace": name, "entity_id": entity_id,
                 "count": len(out), "truncated": truncated, "neighbors": out}
 
     def subgraph(self, entity_id: str, *, depth: int = 1, limit: int = 200,
-                 database: str | None = None) -> dict:
+                 database: str | None = None,
+                 workspace: str | None = None) -> dict:
         """The node plus everything within `depth` hops.
 
         Variable-length Cypher (`*1..n`) cannot take a bound, so `depth` is
         validated by the caller and interpolated as an integer literal.
         """
-        label = self.label
+        label = self._label(workspace)
+        name = self.label_for(workspace)
+        # Like `neighbors`, the far end is labelled so a hop cannot leave the
+        # workspace through an edge that happens to point elsewhere.
         query = (f"MATCH path = (n:`{label}` {{entity_id: $entity_id}})"
-                 f"-[:DIRECTED*1..{int(depth)}]-(m) "
+                 f"-[:DIRECTED*1..{int(depth)}]-(m:`{label}`) "
                  f"WITH n, m, relationships(path) AS rels LIMIT $limit "
                  f"RETURN n, m, rels")
         try:
@@ -307,12 +399,13 @@ class GraphStore:
                 edge = self._edge_payload(rel)
                 edges.setdefault((edge["source"], edge["target"]), edge)
         truncated = len(rows) >= limit
-        return {"workspace": self.settings.graph_workspace, "entity_id": entity_id,
+        return {"workspace": name, "entity_id": entity_id,
                 "depth": int(depth), "nodes": list(nodes.values()),
                 "edges": list(edges.values()), "truncated": truncated}
 
     def search(self, query: str, *, limit: int = 20,
-               database: str | None = None) -> dict:
+               database: str | None = None,
+               workspace: str | None = None) -> dict:
         """Substring match over `entity_id` and `description`.
 
         Deliberately not the full-text index: LightRAG owns that index and
@@ -324,7 +417,8 @@ class GraphStore:
         `entity_id`, 0.5 when it appears only in `description`. Results are
         ordered by `entity_id` so repeated calls return the same page.
         """
-        label = self.label
+        label = self._label(workspace)
+        name = self.label_for(workspace)
         cypher = (f"MATCH (n:`{label}`) "
                   f"WHERE toLower(n.entity_id) CONTAINS toLower($q) "
                   f"OR toLower(coalesce(n.description, '')) CONTAINS toLower($q) "
@@ -346,13 +440,14 @@ class GraphStore:
                  "score": 1.0 if query.lower() in r["entity_id"].lower() else 0.5,
                  "entity_type": r["entity_type"],
                  "description": r["description"]} for r in rows]
-        return {"workspace": self.settings.graph_workspace, "query": query,
+        return {"workspace": name, "query": query,
                 "total": len(hits), "truncated": truncated, "hits": hits}
 
     # ------------------------------------------------------------- write
     def upsert_nodes(self, nodes: Iterable[dict], *,
-                     database: str | None = None) -> int:
-        label = self.label
+                     database: str | None = None,
+                     workspace: str | None = None) -> int:
+        label = self._label(workspace)
         rows = []
         for node in nodes:
             entity_id = (node.get("entity_id") or "").strip()
@@ -384,12 +479,13 @@ class GraphStore:
         except Neo4jError as exc:
             raise GraphStoreError(f"Neo4j upsert_nodes failed: {exc}") from exc
         logger.info("Neo4j nodes upserted count=%d label=%s", written,
-                    self.settings.graph_workspace)
+                    self.label_for(workspace))
         return written
 
     def upsert_edges(self, edges: Iterable[dict], *,
-                     database: str | None = None) -> int:
-        label = self.label
+                     database: str | None = None,
+                     workspace: str | None = None) -> int:
+        label = self._label(workspace)
         rows = []
         for edge in edges:
             source = (edge.get("source") or "").strip()
@@ -440,12 +536,13 @@ class GraphStore:
         except Neo4jError as exc:
             raise GraphStoreError(f"Neo4j upsert_edges failed: {exc}") from exc
         logger.info("Neo4j edges upserted count=%d label=%s", written,
-                    self.settings.graph_workspace)
+                    self.label_for(workspace))
         return written
 
     def delete_node(self, entity_id: str, *,
-                    database: str | None = None) -> int:
-        label = self.label
+                    database: str | None = None,
+                    workspace: str | None = None) -> int:
+        label = self._label(workspace)
         try:
             with self._session(database) as session:
                 # DETACH removes the node's edges with it; leaving dangling
@@ -459,8 +556,9 @@ class GraphStore:
         return int(record["removed"]) if record else 0
 
     def delete_edge(self, source: str, target: str, *,
-                    database: str | None = None) -> int:
-        label = self.label
+                    database: str | None = None,
+                    workspace: str | None = None) -> int:
+        label = self._label(workspace)
         try:
             with self._session(database) as session:
                 # Undirected: the pair is one relationship regardless of which

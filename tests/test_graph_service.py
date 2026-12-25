@@ -350,3 +350,99 @@ def test_search_results_are_ordered_so_a_repeat_call_is_stable(graph) -> None:
 
     query, _params = driver.log[-1]
     assert "ORDER BY entity_id" in query, query
+
+
+# -------------------------------- workbench feedback, 2026-12-25 round
+def test_a_request_workspace_is_escaped_like_the_configured_one(tmp_path) -> None:
+    """`?workspace=` reaches Cypher as a label, so it gets the same escaping.
+
+    It is caller-supplied now, which makes the escaping a security boundary
+    rather than a hygiene rule about configuration.
+    """
+    driver = FakeDriver()
+    store = GraphStore(settings_for(tmp_path), driver=driver)
+
+    store.list_nodes(limit=1, workspace="evil` OR 1=1 //")
+
+    query, _params = driver.log[-1]
+    assert "`evil`` OR 1=1 //`" in query
+    assert query.count("`") == 4
+
+
+def test_an_absent_workspace_falls_back_to_the_configured_one(graph) -> None:
+    store, driver = graph
+
+    store.list_nodes(limit=1)
+
+    query, _params = driver.log[-1]
+    assert "`base`" in query
+
+
+def test_health_counts_edges_inside_the_label() -> None:
+    """The edge match carries the label on both ends.
+
+    Without it the count was the database's `:DIRECTED` total while the node
+    count was the workspace's, so the two numbers described different graphs.
+    """
+    driver = FakeDriver()
+    store = GraphStore(settings_for(Path("/tmp")), driver=driver)
+
+    class _Rec(dict):
+        pass
+
+    driver.session_obj._single = _Rec(nodes=2, edges=1)
+    store.health()
+
+    query = next(q for q, _ in driver.log if "count(n) AS nodes" in q)
+    assert "OPTIONAL MATCH (a:`base`)-[r:DIRECTED]-(b:`base`)" in query
+    assert "WHERE a <> b" in query
+
+
+def test_neighbors_does_not_walk_into_another_label(graph) -> None:
+    """The far end of a traversal is labelled, so a hop stays in the workspace."""
+    store, driver = graph
+
+    store.neighbors("a")
+
+    query, _params = driver.log[-1]
+    assert "-(m:`base`)" in query
+
+
+def test_degree_order_counts_within_the_workspace(graph) -> None:
+    store, driver = graph
+
+    store.list_nodes(order="degree", limit=3)
+
+    query, _params = driver.log[-1]
+    assert "count(DISTINCT r) AS degree" in query
+    assert "ORDER BY degree DESC, n.entity_id ASC" in query
+    # The degree match is scoped on both ends.
+    assert "(n)-[r:DIRECTED]-(m:`base`)" in query
+
+
+def test_degree_order_reports_no_cursor(graph) -> None:
+    """A cursor over a different order would silently skip rows."""
+    store, driver = graph
+    driver.session_obj._rows = [{"n": _Node({"entity_id": f"n{i}"})} for i in range(4)]
+
+    payload = store.list_nodes(order="degree", limit=2)
+
+    assert payload["truncated"] is True
+    assert payload["next_cursor"] is None
+
+
+class _Node:
+    """Minimal node for `_node_payload`: a label set and a property map."""
+
+    def __init__(self, props: dict):
+        self._props = props
+        self.labels = {"base"}
+
+    def __iter__(self):
+        return iter(self._props.items())
+
+    def keys(self):
+        return self._props.keys()
+
+    def __getitem__(self, key):
+        return self._props[key]

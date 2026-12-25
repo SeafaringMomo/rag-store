@@ -330,9 +330,15 @@ GET /v1/health          # rag:read
               "buckets": ["apptest-bucket"], "error": null },
   "graph":  { "status": "connected", "uri": "bolt://10.63.59.6:7687",
               "database": "neo4j", "workspace": "base",
-              "node_count": 2, "edge_count": 1792, "error": null }
+              "node_count": 2, "edge_count": 1,
+              "workspaces": ["base", "lightrag"], "error": null }
 }
 ```
+
+`graph.node_count` 与 `graph.edge_count` 都是**本 workspace** 的计数（同一个标签），
+与 `GET /v1/graph/nodes` / `edges` 的总数一致。早期版本里 `edge_count` 统计的是全库
+`:DIRECTED` 关系，会在本 workspace 只有 1 条边时报出全库的约 293 条。`workspaces`
+列出本库现有的全部标签，用于发现"写入端与网关的 workspace 不一致"。
 
 整体 `status` 只有在三个后端都连通时才是 `connected`。单个后端不可达仍返回
 `200`，在对应字段给出 `error`，运维据此定位是哪一个。`object.bucket_ready`
@@ -666,17 +672,36 @@ DELETE /v1/objects?prefix=conversions/d1/&limit=1000
 
 | 方法 | 路径 | scope | 说明 |
 | --- | --- | --- | --- |
-| `GET` | `/v1/graph/health` | `rag:read` | 连通性与本 workspace 计数 |
-| `GET` | `/v1/graph/nodes?entity_type=&cursor=&limit=` | `rag:read` | 按 `entity_id` 排序分页 |
+| `GET` | `/v1/graph/health` | `rag:read` | 连通性、本 workspace 计数与可见 workspace 列表 |
+| `GET` | `/v1/graph/nodes?entity_type=&cursor=&limit=&order=` | `rag:read` | 分页；`order=entity_id`（默认）或 `degree` |
 | `POST` | `/v1/graph/nodes` | `rag:write` | 批量 merge 节点 |
-| `GET` | `/v1/graph/nodes/{entity_id}` | `rag:read` | 单个实体；不存在 `404` |
-| `DELETE` | `/v1/graph/nodes/{entity_id}` | `rag:write` | 删除实体及其所有边 |
-| `GET` | `/v1/graph/nodes/{entity_id}/neighbors` | `rag:read` | 邻接关系及方向 |
-| `GET` | `/v1/graph/nodes/{entity_id}/subgraph` | `rag:read` | N 跳子图 |
+| `GET` | `/v1/graph/node?entity_id=` | `rag:read` | 单个实体；不存在 `404` |
+| `DELETE` | `/v1/graph/node?entity_id=` | `rag:write` | 删除实体及其所有边 |
+| `GET` | `/v1/graph/node/neighbors?entity_id=` | `rag:read` | 邻接关系及方向 |
+| `GET` | `/v1/graph/node/subgraph?entity_id=&depth=` | `rag:read` | N 跳子图 |
+| `GET` | `/v1/graph/nodes/{entity_id}` | `rag:read` | 同上，路径写法（`entity_id` 不含 `/` 时） |
+| `DELETE` | `/v1/graph/nodes/{entity_id}` | `rag:write` | 同上，路径写法 |
+| `GET` | `/v1/graph/nodes/{entity_id}/neighbors` | `rag:read` | 同上，路径写法 |
+| `GET` | `/v1/graph/nodes/{entity_id}/subgraph` | `rag:read` | 同上，路径写法 |
 | `GET` | `/v1/graph/edges?cursor=&limit=` | `rag:read` | 关系分页 |
 | `POST` | `/v1/graph/edges` | `rag:write` | 批量 merge 关系（无向） |
 | `DELETE` | `/v1/graph/edges?source=&target=` | `rag:write` | 删除一条关系，任意一端命名均可 |
 | `GET` | `/v1/graph/search?q=&limit=` | `rag:read` | `entity_id` / `description` 子串匹配 |
+
+**`entity_id` 含 `/` 时用查询参数写法。** LightRAG 的 `entity_id` 来自文档名，
+可以含 `/`（例如 `Docs/Features.Md`）。路径写法里的 `%2F` 会被解码成路径分隔符，
+于是 `/v1/graph/nodes/Docs/Features.Md` 变成一段更长的路径，匹配不到路由。这时用
+`/v1/graph/node?entity_id=Docs%2FFeatures.Md`（查询串里的 `/` 原样传递）。
+两种写法语义相同，路径写法在 id 不含 `/` 时更简洁。`entity_id` 为空时返回 `400`。
+
+**`?workspace=` 与 `?database=` 并列。** 每个图接口都接受 `?workspace=`，缺省用网关
+配置的 workspace（`NEO4J_WORKSPACE` / `KB_NEO4J_WORKSPACE`，留空为 `base`）。这是
+让一个网关服务多个应用的图命名空间：客户端按自己的 workspace 读写，而不是依赖
+网关进程的配置。workspace 是数据库内的标签，**不越过 database 级的资源授权**——
+`?database=` 决定能打开哪个库，`?workspace=` 只在该库的标签之间选择。
+
+**未知查询参数返回 `422` 并点名**，与请求体拒绝未定义字段一致：传了未实现的
+参数（例如旧版本下拼错的 `order`）不会被静默忽略。
 
 写入节点（幂等 merge）：
 
@@ -769,10 +794,21 @@ GET /v1/graph/search?q=Probe&limit=20      # rag:read
 
 - `depth`：1–3，默认 1（变长 Cypher 的展开量随深度快速增长）。
 - `limit`：列举默认 100、上限 1000；`subgraph` 默认 200、上限 1000。
-- 分页用游标：`next_cursor` 非空时原样回传。
-- **workspace 隔离**：`NEO4J_WORKSPACE` 或 `KB_NEO4J_WORKSPACE` 决定节点标签，
-  留空即 LightRAG 的默认 `base`。**必须与查询端一致**，否则网关读写的是一张
-  应用永远看不到的图。
+- 分页用游标：`next_cursor` 非空时原样回传；`order=degree` 例外，见下一节。
+- `order=degree`：`GET /v1/graph/nodes?order=degree` 按本 workspace 内的连接数倒序，
+  `entity_id` 作次序键。它**不返回游标**（度数不在 `entity_id` 索引里，按索引续页会
+  静默漏行），`truncated` 表示是否还有更多；需要更多时提高 `limit`（上限 1000）或
+  按 `entity_type` 收窄。
+- **整图没有单独入口**：整图 = 翻页列举 `nodes` 与 `edges` 后由客户端组装。不提供
+  无起点的 `subgraph`，因为其返回量随图规模无界增长，与本接口"每个列表都有 `limit`
+  与 `truncated`"的约定冲突。
+- **workspace 选择**：节点的 workspace 标签由 `?workspace=` 指定，缺省为网关配置的
+  `NEO4J_WORKSPACE` / `KB_NEO4J_WORKSPACE`（留空即 LightRAG 的默认 `base`）。
+  一个网关可服务多个应用的图命名空间；写入端与读取端的 `?workspace=` 必须一致，
+  否则读到的是另一张图。`GET /v1/graph/health` 的 `workspaces` 列出本库现有的全部
+  标签，看到空图时先比对它。
+- **workspace 不越过 database 授权**：`?database=` 决定能打开哪个库，`?workspace=`
+  只在该库的标签之间选择；标签不会成为绕过资源授权的入口。
 
 ### 5.8 自身身份（`rag:read`）
 

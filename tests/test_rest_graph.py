@@ -139,3 +139,109 @@ def test_deleting_an_edge_requires_the_write_scope(rest_app, monkeypatch) -> Non
 
 
 
+
+
+# ----------------------------------------- workbench feedback, 2026-12-25 round
+def test_health_counts_edges_inside_the_workspace(rest_app, monkeypatch) -> None:
+    """`edge_count` counted the whole database while `node_count` was scoped.
+
+    The health query matched `()-[r:DIRECTED]-()` with no label on either end,
+    so a workspace holding one edge reported 293 when the database held that
+    many in total. Both numbers now describe the same label.
+    """
+    client, _, _, graph = rest_app
+    graph.nodes["a"] = {"entity_id": "a", "extra": {}}
+    graph.nodes["b"] = {"entity_id": "b", "extra": {}}
+    graph.edges.append({"source": "a", "target": "b"})
+
+    body = client.get("/v1/graph/health", headers=AUTH).json()
+
+    assert body["node_count"] == 2
+    assert body["edge_count"] == 1
+    # The labels present in the database, so a client can spot a workspace
+    # mismatch instead of seeing an empty graph and no explanation.
+    assert "workspaces" in body
+
+
+def test_an_entity_id_with_a_slash_is_reachable_by_query_parameter(rest_app) -> None:
+    """LightRAG ids may contain `/`; a path segment cannot carry one.
+
+    Percent-encoding the slash does not help: the framework decodes it before
+    routing, so the id becomes extra path segments and matches nothing.
+    `?entity_id=` passes it through untouched.
+    """
+    client, _, _, _ = rest_app
+    client.post("/v1/graph/nodes", headers=AUTH,
+                json={"nodes": [{"entity_id": "Docs/Features.Md"}]})
+
+    fetched = client.get("/v1/graph/node", headers=AUTH,
+                         params={"entity_id": "Docs/Features.Md"})
+    neighbours = client.get("/v1/graph/node/neighbors", headers=AUTH,
+                            params={"entity_id": "Docs/Features.Md"})
+
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["entity_id"] == "Docs/Features.Md"
+    assert neighbours.status_code == 200
+
+
+def test_an_entity_query_without_an_id_is_400(rest_app) -> None:
+    client, *_ = rest_app
+
+    response = client.get("/v1/graph/node", headers=AUTH)
+
+    assert response.status_code == 400
+    assert "entity_id" in response.json()["message"]
+
+
+def test_nodes_can_be_ordered_by_degree(rest_app) -> None:
+    """The graph page's first screen is "which entities appear most"."""
+    client, _, _, _ = rest_app
+    client.post("/v1/graph/nodes", headers=AUTH,
+                json={"nodes": [{"entity_id": "hub"}, {"entity_id": "leaf"},
+                                {"entity_id": "spoke"}]})
+    client.post("/v1/graph/edges", headers=AUTH,
+                json={"edges": [{"source": "hub", "target": "leaf"},
+                                {"source": "hub", "target": "spoke"}]})
+
+    body = client.get("/v1/graph/nodes?order=degree", headers=AUTH).json()
+
+    assert body["nodes"][0]["entity_id"] == "hub"
+    assert body["next_cursor"] is None
+
+
+def test_an_unknown_order_is_refused_not_ignored(rest_app) -> None:
+    client, *_ = rest_app
+
+    response = client.get("/v1/graph/nodes?order=alphabetical", headers=AUTH)
+
+    assert response.status_code == 422
+    assert "order" in response.json()["message"]
+
+
+def test_an_unknown_query_parameter_is_refused(rest_app) -> None:
+    """The write side rejects unknown body fields; the read side now does too.
+
+    A silently ignored `order=degree` returned results the caller believed were
+    sorted, which is the same failure as a stored-away `entity_name`: a 200 for
+    something that did not happen.
+    """
+    client, *_ = rest_app
+
+    response = client.get("/v1/graph/nodes?nonsense=1", headers=AUTH)
+
+    assert response.status_code == 422
+    assert "nonsense" in response.json()["message"]
+
+
+def test_the_workspace_parameter_reaches_the_store(rest_app) -> None:
+    """`?workspace=` picks the label; the response names the one that answered.
+
+    A response that always said `base` left the caller unable to tell "the graph
+    is empty" from "the graph you wrote is not the one I am reading".
+    """
+    client, *_ = rest_app
+
+    response = client.get("/v1/graph/nodes?workspace=lightrag", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json()["workspace"] == "lightrag"
