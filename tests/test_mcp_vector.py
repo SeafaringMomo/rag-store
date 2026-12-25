@@ -108,8 +108,8 @@ class FakeVectorStore:
     def client(self, **_: object):
         return object()
 
-    def list_collections(self, client) -> dict:
-        return {"names": ["tmp_documents"], "database": "default"}
+    def list_collections(self, client, database=None) -> dict:
+        return {"names": ["tmp_documents"], "database": database or "default"}
 
     def describe(self, client, name) -> dict:
         return {"name": name, "dimension": 3, "row_count": 2, "loaded": True,

@@ -153,6 +153,12 @@ MINIO_BUCKET=apptest-bucket
 | 大对象下载 | `POST /v1/objects/{key}/presign`（`method=GET`），再 `GET` 该 URL | 预签名 URL |
 | workbench 自行管理传输（分块、重试） | 直连 MinIO | workbench 账号 |
 
+> **role 为 `member` 的调用方默认拿不到预签名 URL。** 预签名响应里的 `url` 是
+> 可直读字节的凭据，网关模板对 `member` 隐藏它（`admin` 不受影响）。所以
+> 上方「预签名」两行要求调用方是 `admin`，或管理员已为 `member` 角色在
+> `field_policies` 表放开 `bucket.url`（见 [`权限说明.md`](权限说明.md) 第 5.1
+> 节）。放开这一字段等于把直连能力授予该角色，属于安全决策而非配置便利。
+
 内联路径受 `RAG_STORE_MAX_INLINE_KB` 与请求体上限 `RAG_STORE_MAX_BODY_MB`
 共同约束，且 base64 使体积增大约三分之一。超过上限时网关返回
 `413 payload_too_large`，`detail.presign_endpoint` 给出对应的预签名端点。
@@ -168,6 +174,9 @@ MINIO_BUCKET=apptest-bucket
    反向代理，并启用 `MINIO_SECURE=true`。
 5. 网关账号与 workbench 账号的密钥分别轮换；轮换 workbench 账号不影响网关
    签发的 URL 之外的服务。
+6. 网关层次的第一道防线是**隐藏 `url` 字段**：`member` 默认拿不到预签名 URL。
+   为 `member` 放开 `bucket.url` 是一项显式决定，应记录在部署说明中，并定期
+   复核是否仍有必要——一旦放开，持有该 URL 的一方即可绕过网关的全部控制。
 
 ## 7. 验证清单
 
@@ -176,6 +185,7 @@ MINIO_BUCKET=apptest-bucket
 | `curl -k https://10.63.59.6:8765/healthz` | `200` |
 | 在 workbench 上 `curl http://10.63.59.6:9000/minio/health/live` | `200` |
 | `POST /v1/objects/{key}/presign` 返回的 URL 主机名 | 等于 `MINIO_ENDPOINT` |
+| `POST /v1/objects/{key}/presign` 的响应来自 `member` 账号 | 无 `url` 字段（除非已放开 `bucket.url`） |
 | 用返回的 URL 执行 `PUT` | `200`，对象大小与源文件一致 |
 | 用 workbench 账号执行 `mc ls` | `AccessDenied` |
 | 用 workbench 账号执行 `mc rm` | `AccessDenied` |

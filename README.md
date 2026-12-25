@@ -87,10 +87,20 @@ PostgreSQL 的一个 schema，使多个网关副本共享同一份状态。
 支持逐资源授予只读或读写）、配额限流。另有响应层控制：字段隐藏与敏感词脱敏。
 细节与验证结果见 [`docs/权限说明.md`](docs/权限说明.md)。
 
+`role` 与 token scope 是独立的两层：scope 决定能进入哪些路由，role 决定能访问
+哪些库与桶。停用一个账号会立即使其**已签发**的 token 失效（除 `/v1/me` 仍可
+调用，用于让客户端看到 `enabled: false`），不必等到 token 过期。
+
 ### 3.3 大文件
 
 不超过 `RAG_STORE_MAX_INLINE_KB` 的对象经网关内联传输；更大的对象切换为
 预签名 URL，字节直接在客户端与 MinIO 之间流动，不经过网关。
+
+预签名 URL 等同于可直接读取字节的凭据，因此对 `member` 默认不返回 `url`
+字段（`admin` 不受限）。需要让某个 member 使用直连时，用 `field_policies`
+表显式放开，而不是给该账号管理员角色。见
+[`docs/权限说明.md`](docs/权限说明.md) 第 5.1 节与
+[`docs/MinIO直连方案.md`](docs/MinIO直连方案.md)。
 
 ### 3.4 审计与可观测
 
@@ -199,6 +209,13 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
   --scope rag:read --scope rag:write
 ```
 
+它写入的是网关**当前配置的后端**：配置了 `RAG_STORE_DATABASE_URL` 时写
+PostgreSQL schema，否则写 `data/oauth.sqlite3`。两者由同一处 `Settings` 决定，
+所以登记的客户端总能被 `/token` 读到。
+
+`--scope` 是**全量覆盖**而不是追加（登记一个已有客户端时）。要为一个客户端
+增加 scope，把完整的 scope 列表重新给出。
+
 仓库还提供 [`docs/store_token.py`](docs/store_token.py)：只依赖标准库，把网关的
 `rag-store-ca.crt` 放在同目录后运行，即可在无浏览器的情况下取得 token；加
 `--json` 输出含 `refresh_token` 的完整 token 文档。它面向运维调试，常驻客户端应
@@ -207,7 +224,7 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
 ## 8. 测试
 
 ```bash
-.venv/bin/python -m pytest tests -q                        # 全量（约 25 秒）
+.venv/bin/python -m pytest tests -q                        # 全量（约 30 秒）
 .venv/bin/python -m pytest tests/test_rest_vector.py -q    # 只跑改动涉及的
 ```
 
@@ -218,3 +235,7 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
 测试在驱动边界打桩，不需要运行中的 Milvus / MinIO / Neo4j。TUI 测试使用
 `httpx.MockTransport` 模拟网关，同样不需要真实服务。PostgreSQL 相关用例在未设置
 `RAG_STORE_TEST_PG_URL` 时跳过。
+
+仓库外还有一个针对运行中网关的黑盒验收目录 `store-api-test/`（权限、入库、
+检索三个文件，只持 base URL 与 CA，不 import 本包）；它不属于本仓库，说明见该
+目录下的 `README.md`。

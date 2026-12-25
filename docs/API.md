@@ -166,7 +166,9 @@ POST /token
 ```
 
 - **刷新**：`POST /token` + `grant_type=refresh_token`，旧 refresh token 立即失效（轮换）。
-- **撤销**：`POST /revoke`。
+- **撤销**：`POST /revoke`（RFC 7009），`token` + `client_id` 即可；公开客户端
+  无需 `client_secret`。未知或不属于该 client 的 token 仍返回 `200`，
+  `client_id` 未登记返回 `401 unauthorized_client`。
 - **动态注册关闭**：client 由部署方预置，把 `client_id`、`redirect_uri`、允许的 scope 交给运维。
 
 > `code` 是先校验、后消费：PKCE 或 redirect 校验失败时 code 仍可重试，
@@ -353,6 +355,9 @@ GET /v1/health          # rag:read
 { "names": ["docs"], "database": "default" }
 ```
 
+`database` 是**本次实际查询的库**，由 `?database=` 决定（缺省为配置的默认库）。
+普通成员应据此核对响应来自它被授权的那个库，而不是配置里的默认库。
+
 创建 / 校验（幂等）——新建返回 `201`，已存在返回 `200`；维度不一致返回 `422`，
 **不会**改写已有集合：
 
@@ -470,6 +475,9 @@ POST /v1/vector/chunks/search      # rag:read
   接近，供按 LightRAG 约定比较的调用方使用。两者同时返回，语义方向各自固定。
 - `chunks_list` 的读回不是相似度检索，其 `distance` 为 `null`。
 - 请求里出现未定义参数（例如 `output_fields`）返回 `422` 并点名该字段。
+- `query_vector` 的维度必须与集合创建时的维度一致；不一致返回 `422`，`message`
+  给出两边的维度（例如 `query_vector has dimension 3; collection 'docs' was
+  created with 4`）。这是调用方的错误，不是后端故障，因此不是 `502`。
 - `page` / `section` 解析不到时为 `null`，不报错。
 - `filter` 是 Milvus 布尔表达式，**只用于过滤，不承担鉴权**。
 
@@ -587,6 +595,15 @@ POST /v1/objects/documents/d1/a.pdf/presign
 ```
 
 `expires_in` 范围 60–604800 秒，缺省用 `RAG_STORE_PRESIGN_TTL`。
+
+`url` 是可直接读取字节的凭据，**对普通成员默认不返回**：`member` 调用该接口
+得到 200，但响应中没有 `url` 字段（`admin` 正常返回）。普通成员因此无法走预签名
+直连，只能经 `GET /v1/objects/{key}` 读内联内容。要允许某个 member 直连，用
+`field_policies` 表放开 `bucket` 资源的 `url` 字段，见
+[`权限说明.md`](权限说明.md) 第 5.1 节。
+
+对象列举的 `limit` 取值 1–1000，超界返回 `422 invalid_request`（与按前缀删除的
+5000 上限不同）。
 
 **写操作不会创建 bucket。** `PUT /v1/objects/{key}?bucket=` 与
 `POST /v1/objects/{key}/presign`（`method=PUT`）都要求目标 bucket 已存在；
@@ -777,7 +794,9 @@ GET /v1/me      # rag:read
 
 - `role` 为 `admin` 或 `member`；`rag:admin` 的 token 不会改变 `role`，两者
   是独立的一层。
-- `enabled=false` 表示 subject 存在但已被停用，此时的请求会在授权阶段被拒绝。
+- `enabled=false` 表示账号已被停用或已删除：除本接口外，它的请求一律返回
+  `403 insufficient_scope`（`detail.enabled` 为 `false`）。本接口仍可调用，
+  否则客户端无从得知 `403` 的原因是账号被停用而不是缺授权。
 - `grants` 是该 subject 的全部资源授权，按只读 / 读写区分；`admin` 不受其约束，
   该列表通常为空。
 - 只返回调用者自己的授权，看不到其它账户。
@@ -836,6 +855,8 @@ POST /v1/users
 
 - `role`：`admin` 可访问一切且绕过授权检查；`member` 只能访问被显式授权的资源。
 - `password` 仅在 `auth_mode=oauth` 时用于同意页登录；省略则保留原密码。
+- `enabled: false` 停用账号：已签发的 token 立即失效（除 `/v1/me` 外一律
+  `403`），且无法再登录取得新 token；`admin` 不豁免。
 - 不能删除自己（`422`），避免管理员把自己锁在外面。
 
 #### 授权
@@ -870,6 +891,7 @@ PUT /v1/users/workbench/quota
 
 - 超出返回 `429 too_many_requests`，带 `Retry-After` 头与 `detail.reset_at`。
 - `max_calls: 0` 表示不限制。
+- 仅当网关 `RAG_STORE_RATE_LIMIT_ENABLED=true` 时计数；关闭时保存的配额不生效。
 - 默认值与管理员豁免规则见 [`权限说明.md`](权限说明.md) 第 4 节。
 
 #### 响应字段策略

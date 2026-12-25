@@ -304,6 +304,39 @@ def build_app(settings: Settings | None = None) -> Starlette:
         async def device_verify(request):
             return await device.verification(request)
 
+        async def revoke(request):
+            """RFC 7009 for public clients.
+
+            The SDK's `RevocationHandler` validates its body through a model
+            that marks `client_secret` as required, so a client registered with
+            `token_endpoint_auth_method=none` — every client this gateway
+            seeds — could not revoke anything without inventing a secret it
+            does not have. The RFC makes the field optional and says to answer
+            200 for a token that is unknown or belongs to somebody else; this
+            is that behaviour, over the same provider.
+            """
+            form = await request.form()
+            client_id = str(form.get("client_id", "")).strip()
+            client = await provider.get_client(client_id) if client_id else None
+            if client is None:
+                return JSONResponse(
+                    {"error": "unauthorized_client",
+                     "error_description": "invalid client_id"},
+                    status_code=401,
+                    headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+            token_value = str(form.get("token", ""))
+            # RFC 7009 §2.1: the hint is advisory only. Look the value up in
+            # both tables regardless, so a wrong hint cannot leave a live token
+            # in place.
+            for load in (provider.load_access_token,
+                         lambda value: provider.load_refresh_token(client, value)):
+                token = await load(token_value) if token_value else None
+                if token is not None and token.client_id == client.client_id:
+                    await provider.revoke_token(token)
+                    break
+            return Response(status_code=200, headers={
+                "Cache-Control": "no-store", "Pragma": "no-cache"})
+
         # The SDK's metadata document is built from a fixed grant list, so it is
         # rebuilt with the device grant and `device_authorization_endpoint`
         # advertised; a grant absent from the metadata cannot be discovered.
@@ -317,10 +350,12 @@ def build_app(settings: Settings | None = None) -> Starlette:
             Route("/device_authorization", device_authorize, methods=["POST"]),
             Route("/device", device_verify, methods=["GET", "POST"]),
             Route("/token", token, methods=["POST", "OPTIONS"]),
+            Route("/revoke", revoke, methods=["POST", "OPTIONS"]),
         ]
         # The SDK routes this module replaces outright. Everything else — the
-        # resource metadata, /revoke — is kept as it is.
-        replaced = ("/.well-known/oauth-authorization-server", "/token", "/authorize")
+        # resource metadata — is kept as it is.
+        replaced = ("/.well-known/oauth-authorization-server", "/token", "/authorize",
+                    "/revoke")
         sdk_routes = [route for route in auth_routes
                       if getattr(route, "path", "") not in replaced]
 

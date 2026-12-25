@@ -30,8 +30,11 @@ REDACTED = "***"
 # for "every element of". Admin is exempt (it has no rows, and a policy row for
 # admin would be a way to lock the operator out of their own gateway).
 DEFAULT_HIDDEN: dict[str, tuple[str, ...]] = {
-    # `presign.url` is the important one: it *is* a credential.
-    "bucket": ("etag", "last_modified", "presign.url"),
+    # `url` is the important one: it *is* a credential. The presign response is
+    # `{bucket, key, url, method, expires_in}` — the URL sits at the top level,
+    # so the rule is `url`, not `presign.url`. The old nested path matched
+    # nothing and every member received a working direct-download URL.
+    "bucket": ("etag", "last_modified", "url"),
     "milvus_database": ("row_count",),
     "neo4j_database": ("description",),
 }

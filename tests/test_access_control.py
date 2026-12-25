@@ -841,3 +841,93 @@ def test_omitting_an_ungranted_database_is_400_not_403(access_app) -> None:
     assert response.status_code == 400
     assert response.json()["error"] == "invalid_request"
     assert "database=" in response.json()["message"]
+
+
+# ---------------------------------------------------- permission-matrix: presign
+def test_a_member_does_not_receive_a_presigned_url(access_app) -> None:
+    """`presign.url` is a credential, and it is a *top-level* field.
+
+    The hide rule was written as `presign.url`, but the response is
+    `{bucket, key, url, method, expires_in}` — nothing is nested under
+    `presign`, so the rule matched nothing and every member received a working
+    direct-download URL, bypassing the inline ceiling and every field policy.
+    """
+    client, _vector, objects, _graph, _store, as_user = access_app
+    as_user("member")
+    objects.objects["a.pdf"] = b"big"
+
+    # `scratch` is the fixture's bucket with a write grant; presign is a POST,
+    # so a read-only grant is refused before the response is built.
+    response = client.post("/v1/objects/a.pdf/presign?bucket=scratch",
+                           headers=AUTH, json={"method": "GET"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "url" not in body
+    assert body["method"] == "GET"
+
+
+def test_an_admin_still_receives_a_presigned_url(access_app) -> None:
+    client, _vector, objects, _graph, _store, as_user = access_app
+    as_user("admin")
+    objects.objects["a.pdf"] = b"big"
+
+    body = client.post("/v1/objects/a.pdf/presign?bucket=scratch",
+                       headers=AUTH, json={"method": "GET"}).json()
+
+    assert body["url"]
+
+
+# --------------------------------------------------- permission-matrix: disabled
+def test_a_disabled_account_cannot_keep_using_its_token(access_app) -> None:
+    """Disabling stopped the *next* login, not the token already issued.
+
+    `_role_of` demoted a disabled subject to member, and a member with a grant
+    kept reading — so the one action taken because a token leaked left the
+    leaked token working until it expired. A token outliving its account is the
+    normal case, so the check runs on every request.
+    """
+    client, _vector, objects, _graph, store, as_user = access_app
+    store.put_user("frozen", role="member", password="pw")
+    store.set_grant("frozen", "bucket", "documents", write=True)
+    as_user("frozen")
+
+    # Live before the disable.
+    assert client.get("/v1/objects?bucket=documents", headers=AUTH).status_code == 200
+
+    store.put_user("frozen", role="member", password="pw", enabled=False)
+
+    refused = client.get("/v1/objects?bucket=documents", headers=AUTH)
+    assert refused.status_code == 403
+    assert refused.json()["detail"]["enabled"] is False
+
+
+def test_me_still_answers_for_a_disabled_account(access_app) -> None:
+    """A disabled caller must be able to learn *why* every request now fails."""
+    client, _vector, _objects, _graph, store, as_user = access_app
+    store.put_user("frozen2", role="member", password="pw", enabled=False)
+    as_user("frozen2")
+
+    response = client.get("/v1/me", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json()["enabled"] is False
+
+
+def test_me_reports_a_deleted_account_as_disabled(access_app) -> None:
+    """A deleted subject has no row, and must not read as `enabled: true`.
+
+    `enabled` was `user is None or user.enabled`, so a token whose account had
+    been deleted got `enabled: true` from `/v1/me` while every other route
+    refused it with `detail.enabled: false` — the one route a client consults
+    to explain a 403 told it the opposite.
+    """
+    client, _vector, _objects, _graph, store, as_user = access_app
+    store.put_user("gone_user", role="member", password="pw")
+    store.delete_user("gone_user")
+    as_user("gone_user")
+
+    response = client.get("/v1/me", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json()["enabled"] is False

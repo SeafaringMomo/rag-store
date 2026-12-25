@@ -64,8 +64,8 @@ class FakeVectorStore:
         self.last_database = kwargs.get("database")  # type: ignore[assignment]
         return object()
 
-    def list_collections(self, _client) -> dict:
-        return {"names": ["tmp_documents"], "database": "default"}
+    def list_collections(self, _client, database=None) -> dict:
+        return {"names": ["tmp_documents"], "database": database or "default"}
 
     def describe(self, _client, name) -> dict:
         return {"name": name, "dimension": 2, "row_count": 3, "loaded": True,
@@ -151,6 +151,13 @@ class FakeObjectStore:
         return {"bucket": bucket or "test-documents",
                 "removed": 1 if existed else 0,
                 "keys": [key] if existed else []}
+
+    def presign(self, key, method="GET", bucket=None, expires_in=None) -> dict:
+        # The real shape: the URL is a *top-level* field, which is what the
+        # presentation rule has to match.
+        return {"bucket": bucket or "test-documents", "key": key,
+                "url": f"http://minio.test/{bucket}/{key}?sig=x",
+                "method": method.upper(), "expires_in": expires_in or 900}
 
     def ensure_bucket(self, bucket=None) -> tuple[dict, bool]:
         """Returns (bucket info, created) — the store's own contract."""

@@ -402,3 +402,25 @@ def test_head_answers_200_with_no_body(rest_app) -> None:
 
     assert response.content == b""
 
+
+
+# --------------------------------------------------------------- list limits
+def test_object_list_refuses_a_limit_above_the_ceiling(rest_app) -> None:
+    """`limit` had no bound on the REST route: 1001 was answered past the
+    documented cap and a negative value returned an empty `truncated` page."""
+    client, *_ = rest_app
+
+    assert client.get("/v1/objects", headers=AUTH,
+                      params={"limit": 1001}).status_code == 422
+    assert client.get("/v1/objects", headers=AUTH,
+                      params={"limit": 0}).status_code == 422
+
+
+def test_object_list_at_the_ceiling_is_accepted(rest_app) -> None:
+    client, _vector, objects, _graph = rest_app
+    objects.objects["documents/a.md"] = b"x"
+
+    response = client.get("/v1/objects", headers=AUTH, params={"limit": 1000})
+
+    assert response.status_code == 200
+    assert response.json()["count"] == 1

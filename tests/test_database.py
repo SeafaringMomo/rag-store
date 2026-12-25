@@ -332,3 +332,30 @@ def test_a_device_code_survives_its_own_expiry_round_trip(pg) -> None:
     assert row["expires_at"] == pytest.approx(expires, abs=0.01)
     assert store.approve_device("CCCC-DDDD", "alice") is not None
     assert store.take_device("dev-float") is not None
+
+
+def test_client_registration_reaches_the_backend_the_gateway_reads(pg, tmp_path) -> None:
+    """Seeding and the admin route must write where `/token` reads.
+
+    Both constructed `OAuthStore(<path>)`, which is SQLite regardless of the
+    configured backend. With a PostgreSQL URL the gateway read clients from the
+    schema, so a seeded client was invisible — `rag-store-seed-client` reported
+    success and every login failed with `unauthorized_client`.
+    """
+    import dataclasses
+
+    from rag_store.gateway.main import oauth_database
+    from rag_store.gateway.seed_client import main as seed_main
+    from tests.conftest import settings_for
+
+    settings = dataclasses.replace(
+        settings_for(tmp_path, auth_mode="oauth"),
+        database_url=pg.url, database_schema=pg.schema)
+
+    assert seed_main(["--client-id", "wb", "--redirect-uri", "http://127.0.0.1/cb",
+                      "--scope", "rag:read"], settings=settings) == 0
+
+    # The provider's store is the same `settings.database(...)` handle.
+    assert OAuthStore(settings.database(oauth_database(settings))).get_client("wb")
+    # And nothing leaked into a SQLite file beside the audit trail.
+    assert not oauth_database(settings).exists()

@@ -264,6 +264,9 @@ scp operator@10.63.59.6:/tmp/rag-store-ca.crt ~/rag-store-ca.crt
 - 顶部下拉框选择桶（列表来自 health），支持按前缀过滤。
 - 超过 `RAG_STORE_MAX_INLINE_KB` 的对象，预览会提示改用预签名；下载与上传
   的字节不经过网关。
+- 若登录账号是 `member` 且其角色未放开 `bucket.url`，预签名响应里没有 `url`，
+  TUI 无法直连下载——这是网关的默认隐藏规则，不是 TUI 的故障。用 `admin`
+  登录，或由管理员放开该字段（见 [`权限说明.md`](权限说明.md) 第 5.1 节）。
 - 删除需键入对象名确认。
 
 ### 5.4 图谱
@@ -297,12 +300,16 @@ scp operator@10.63.59.6:/tmp/rag-store-ca.crt ~/rag-store-ca.crt
 
 - 新建 / 修改：subject、显示名、角色、密码。密码留空表示不修改，不会清空
   已有密码。
+- 状态：启用 / 停用。停用会**立即**让该账号已签发的 token 失效（除 `/v1/me`
+  外一律 `403`），不需要等 token 过期；重新登录也取不到新 token。
 - 授权：选择资源类型（Milvus database / Neo4j database / MinIO bucket）、
   填写名称、选择只读或读写后添加。已授权列表可逐条删除。
-- 配额：窗口秒数与次数上限（0 表示不限），保存后即时生效。
+- 配额：窗口秒数与次数上限（0 表示不限），保存后即时生效。需网关端
+  `RAG_STORE_RATE_LIMIT_ENABLED=true` 才会真正计数，否则保存的配额不生效。
 - OAuth 客户端：登记 `client_id`、`redirect_uri`、scopes（逗号分隔），以及
   删除选中项。仅 `oauth` 模式有意义；`dev` 模式显示"dev 模式无 OAuth
-  客户端"，不报错。
+  客户端"，不报错。登记写入网关当前配置的数据库（SQLite 或 PostgreSQL），与
+  `rag-store-seed-client` 一致，登记后即可登录。
 
 ## 6. 键位
 

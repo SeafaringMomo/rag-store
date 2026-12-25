@@ -8,6 +8,8 @@
   新增 6 项 HEAD 回归，`tests/test_graph_service.py` 新增 3 项搜索回归）
 - 验证方式：临时实例（`127.0.0.1:8771`，自带 CA TLS）连接真实 Milvus / MinIO /
   Neo4j 复现并验证，验证后已停止
+- 后续修复：见文末「后续修复（验收套件回查）」；全文测试数在补入该批回归后为
+  `307 passed`（SQLite 默认）与 `319 passed`（含 `RAG_STORE_TEST_PG_URL`）
 
 ---
 
@@ -216,10 +218,13 @@ GET /v1/graph/search?q=Probe&limit=1    -> 200, total=1, truncated=true
   - 重建而非就地修改：SDK 的 `OAuthMetadata` 模型没有该字段，且其
     `grant_types_supported` 由固定列表生成。
 - 路由装配：`/authorize`、`/token`、`/.well-known/oauth-authorization-server`
-  由本模块接管，其余 SDK 路由（`/revoke`、资源元数据）保持原样。
+  由本模块接管，其余 SDK 路由（资源元数据）保持原样。
   - `/token` 只拦截 device grant，其它 grant 原样委托给 SDK 的 `TokenHandler`。
   - 原因：SDK 的路由把处理器包在 ASGI 中间件里，`route.endpoint` 不是请求处理器，
     必须用同一 provider 重建处理器。
+  - `/revoke` 后来也改为本模块实现：SDK 的 `RevocationHandler` 要求
+    `client_secret`，而本网关的客户端都是公开客户端（`token_endpoint_auth_method=none`），
+    按 RFC 7009 它应可选。见下方「后续修复」。
 
 `docs/store_token.py`（由仓库外的 `tui_oauth/store_token.py` 移入，随本次提交）
 
@@ -373,6 +378,27 @@ MCP SDK 的 `AuthorizationHandler` 对「客户端不存在」与「redirect_uri
   记录并在签发 token 时带回。
 - 设备码轮询的 `slow_down` 仅依据上次轮询时间判断，不累计增加间隔（RFC 8628 允许
   实现选择不递增）。
+
+## 后续修复（验收套件回查）
+
+用仓库外的 `store-api-test` 验收套件（设备码授权逐账号登录，TLS 固定 CA）回查
+运行中的网关时，发现并修复了以下问题。它们不在 workbench 的原始反馈里，但同属
+「文档与行为不一致」，一并记录。
+
+| 问题 | 现象 | 处理 |
+| --- | --- | --- |
+| `/revoke` 要求 `client_secret` | 公开客户端按文档撤销 token 得到 `400 invalid_request: client_secret: Field required` | 本模块重写 `/revoke`：`token` + `client_id` 即可，未知 token 仍返回 `200`（RFC 7009） |
+| 预签名 `url` 对 member 未隐藏 | member 调用 `/presign` 拿到完整 URL，可绕过内联上限 | 隐藏规则由 `presign.url` 改为顶层 `url` |
+| 停用账号的旧 token 仍可用 | 停用后旧 token 仍 200 | 每请求检查账号当前状态，`/v1/me` 豁免以便看到 `enabled: false` |
+| 已删除账号的 `/v1/me` 报告 `enabled: true` | 与其余路由的 `403`/`detail.enabled: false` 矛盾 | 已删除账号同样报告 `enabled: false` |
+| 列举集合回带的 `database` 恒为默认库 | `?database=perm_alpha` 时仍回 `apptest_database` | 回带本次实际查询的库 |
+| 对象列举 `limit` 无校验 | `limit=1001` 放行，`limit=-1` 返回空 | 加 1–1000 校验 |
+| 向量维度不符返回 502 | 带 Milvus 内部错误文本 | 改为 `422` 并给出两边维度 |
+| seed 与 `/v1/oauth/clients` 写死 SQLite | PostgreSQL 部署下登记成功却无法登录 | 改用 `settings.database(...)`，与网关读的是同一个后端 |
+
+回归测试见 `tests/test_gateway_device.py`、`tests/test_access_control.py`、
+`tests/test_rest_object.py`、`tests/test_vector_service.py`、`tests/test_database.py`；
+权限相关的说明见 [`权限说明.md`](权限说明.md) 第 9.4 节。
 
 ## 越权记录
 

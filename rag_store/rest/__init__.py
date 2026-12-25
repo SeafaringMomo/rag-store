@@ -394,6 +394,31 @@ def _is_admin(ctx: RestContext, caller: Caller) -> bool:
     return _role_of(ctx, caller) == ROLE_ADMIN
 
 
+def _require_enabled(ctx: RestContext, caller: Caller) -> None:
+    """Refuse an account that was disabled or deleted after its token was issued.
+
+    `_role_of` already demotes a disabled subject to member, but "member" is not
+    "forbidden": a member with a grant kept reading the resource until the
+    token expired, so disabling an account only stopped the *next* login. A
+    token outliving its account is the normal case (a leaked token is why the
+    account is disabled), so the check has to run on every request.
+
+    The dev token is the deployment owner and has no `users` row; `_is_admin`
+    is true for it, so it is never refused here.
+    """
+    if ctx.access is None or not caller.subject or _is_admin(ctx, caller):
+        return
+    user = ctx.access.get_user(caller.subject)
+    if user is not None and user.enabled:
+        return
+    metrics.AUTH_FAILURES.labels(reason="account_disabled").inc()
+    state = "disabled" if user is not None else "unknown"
+    raise RestError(
+        403, "insufficient_scope",
+        f"account {caller.subject!r} is {state}; its token can no longer be used",
+        detail={"subject": caller.subject, "enabled": False})
+
+
 def _milvus_default(settings: Settings) -> str:
     """The default database, spelled the way the backend opens it.
 
@@ -633,7 +658,7 @@ def _audit(ctx: RestContext, request: Request, *, server: str, tool: str,
 
 def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
            handler: Callable[[Request, RestContext, Caller], Awaitable[Response]],
-           resource: str | None = None) -> Route:
+           resource: str | None = None, allow_disabled: bool = False) -> Route:
     """Wrap a handler with auth, error mapping, metrics and the audit trail.
 
     Doing it here rather than in each handler is what keeps the REST surface
@@ -643,6 +668,11 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
     the resource-level grant is checked here — *before* the handler, so no
     code path can reach a backend without passing the gate. Routes that span
     resources (the health listing) pass `None` and filter in the handler.
+
+    `allow_disabled` keeps `/v1/me` reachable for a disabled account: it is how
+    a client learns the account was disabled (`enabled: false`), and refusing
+    it would leave the answer to "why did every call start failing?" available
+    only from an administrator.
     """
 
     async def endpoint(request: Request) -> Response:
@@ -655,6 +685,8 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
         status, error = metrics.STATUS_OK, ""
         try:
             _require(caller, scope)
+            if not allow_disabled:
+                _require_enabled(ctx, caller)
             _check_rate(ctx, caller)
             if resource is not None:
                 # Whether the caller named the resource decides 400 vs 403 for a
@@ -736,8 +768,9 @@ def routes(settings: Settings | None = None) -> list[Route]:
 
     def vector_routes() -> list[Route]:
         async def collections(request, c, caller) -> Response:
-            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=10)
-            payload = c.vector.list_collections(client)
+            database = _requested_name(request, RESOURCE_MILVUS_DB, c.settings)
+            client = c.vector.client(database=database, timeout=10)
+            payload = c.vector.list_collections(client, database)
             return _json(vector_contracts.CollectionList.model_validate(payload))
 
         async def create_collection(request, c, caller) -> Response:
@@ -863,7 +896,11 @@ def routes(settings: Settings | None = None) -> list[Route]:
         async def list_objects(request, c, caller) -> Response:
             prefix = request.query_params.get("prefix", "")
             bucket = request.query_params.get("bucket") or None
-            limit = int(request.query_params.get("limit", 1000))
+            # Same ceiling the MCP tool applies. The REST route accepted any
+            # integer, so `limit=1001` answered past the documented cap and a
+            # negative limit silently returned an empty truncated page.
+            limit = validation.bounded_limit(
+                int(request.query_params.get("limit", 1000)), maximum=1000)
             payload = c.objects.list_objects(prefix=prefix, bucket=bucket, limit=limit)
             return _json(object_contracts.ObjectList.model_validate(payload))
 
@@ -1136,10 +1173,20 @@ def routes(settings: Settings | None = None) -> list[Route]:
             return _json(CallerIdentity(
                 subject=caller.subject, client_id=caller.client_id,
                 scopes=sorted(caller.scopes), role=role,
-                enabled=user is None or user.enabled, grants=grants))
+                # A deleted account has no row (`user is None`) and every other
+                # route already refuses it; reporting `enabled: true` here would
+                # have told the client the opposite of what is happening. The
+                # deployment owner (the dev token, with no `users` row) stays
+                # enabled, which `_is_admin` decides.
+                enabled=_is_admin(c, caller) or (user is not None and user.enabled),
+                grants=grants))
 
         return [
-            _route("/me", ["GET"], SCOPE_READ, "gateway", "identity_get", me),
+            # `allow_disabled`: this is the route a client uses to find out its
+            # account was disabled, so it must answer for one. Every other
+            # route refuses a disabled subject.
+            _route("/me", ["GET"], SCOPE_READ, "gateway", "identity_get", me,
+                   allow_disabled=True),
             # `rag:admin`, not `rag:read`: the trail carries every caller's
             # identity, which is more than a reader has any business seeing.
             _route("/audit", ["GET"], SCOPE_ADMIN, "gateway", "audit_list",
@@ -1262,7 +1309,9 @@ def routes(settings: Settings | None = None) -> list[Route]:
             from rag_store.gateway.store import OAuthStore
 
             from rag_store.gateway.main import oauth_database
-            return OAuthStore(oauth_database(c.settings))
+            # Same backend the gateway's OAuth provider uses; the raw path is
+            # SQLite only, so a PostgreSQL deployment listed nothing here.
+            return OAuthStore(c.settings.database(oauth_database(c.settings)))
 
         def _client_out(client) -> ClientOut:
             return ClientOut(client_id=client.client_id,

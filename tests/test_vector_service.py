@@ -52,6 +52,9 @@ class FakeMilvus:
     def has_collection(self, _name: str) -> bool:
         return self.exists
 
+    def list_collections(self) -> list[str]:
+        return []
+
     def describe_collection(self, _name: str) -> dict:
         return {"fields": [{"name": n} for n in self._fields]}
 
@@ -209,3 +212,57 @@ def test_document_chunks_reports_no_distance(tmp_path) -> None:
         store.document_chunks(client, "docs", "d")[0])
 
     assert chunk.distance is None
+
+
+class _DimensionedMilvus(FakeMilvus):
+    """Reports a 4-wide vector column and records whether `search` was reached."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.searched = False
+
+    def describe_collection(self, _name: str) -> dict:
+        return {"fields": [{"name": "id"}, {"name": "content"},
+                           {"name": "vector", "params": {"dim": 4}}]}
+
+    def search(self, **_kwargs):
+        self.searched = True
+        return [[]]
+
+
+def test_a_query_vector_of_the_wrong_width_is_a_caller_error(tmp_path) -> None:
+    """A 3-wide query against a 4-wide collection used to reach Milvus, raise
+    inside the segment and surface as a 502 carrying the engine's own error
+    text. It is a caller mistake, so it is named before the query is sent."""
+    store = VectorStore(settings_for(tmp_path))
+    client = _DimensionedMilvus()
+
+    with pytest.raises(VectorStoreError, match="dimension 3"):
+        store.search(client, collection="docs", query_vectors=[[1.0, 0.0, 0.0]],
+                     top_k=3)
+
+    assert client.searched is False
+
+
+def test_a_query_vector_of_the_right_width_still_searches(tmp_path) -> None:
+    store = VectorStore(settings_for(tmp_path))
+    client = _DimensionedMilvus()
+
+    store.search(client, collection="docs", query_vectors=[[1.0, 0.0, 0.0, 0.0]],
+                 top_k=3)
+
+    assert client.searched is True
+
+
+def test_list_collections_reports_the_database_it_was_opened_for(tmp_path) -> None:
+    """`?database=` selects the database; the answer must say which one.
+
+    The response echoed the *configured* default, so a member authorized for a
+    second database listed it and was told it had read the first.
+    """
+    store = VectorStore(settings_for(tmp_path, milvus_database="apptest-database"))
+    client = FakeMilvus([])
+
+    assert store.list_collections(client, "perm_alpha")["database"] == "perm_alpha"
+    # No explicit name: the configured default, unchanged from before.
+    assert store.list_collections(client)["database"] == "apptest_database"

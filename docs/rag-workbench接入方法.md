@@ -197,6 +197,18 @@ curl -s --cacert $CA -H "Authorization: Bearer $TOKEN" \
 [`MinIO直连方案.md`](MinIO直连方案.md)。workbench 账号只具备目标 bucket 内的
 `GetObject` / `PutObject`，不具备列举与删除权限；删除只能经网关执行。
 
+**注意：`member` 账号默认拿不到预签名 `url`。** 第 4 节建议 workbench 使用
+`member` 账号，而 `member` 的模板隐藏了预签名响应里的 `url` 字段（它等同于可
+直接读取字节的凭据）。因此以 `member` 身份调用 `/presign` 会得到 200 但响应中
+没有 `url`，workbench 会无法完成大对象传输。两种可行做法：
+
+1. **推荐**：workbench 只走内联路径，保持 `member` 账号；把
+   `RAG_STORE_MAX_INLINE_KB` 调到业务需要的大小。缺点是大于该值的对象无法读取。
+2. 需要预签名直连时，由管理员在网关的 `field_policies` 表为 `member` 角色放开
+   `bucket` 资源的 `url` 字段（见 [`权限说明.md`](权限说明.md) 第 5.1 节）。
+   这是一项安全取舍：放开后该角色的 presign URL 可直读字节，不受网关审计、
+   配额与脱敏约束。不要为了这一点把 workbench 改成 `admin` 账号。
+
 ## 7. 网络与防火墙
 
 | 方向 | 端口 | 是否必需 |
@@ -217,6 +229,7 @@ Milvus 与 Neo4j 没有 OAuth 层。将其暴露给 workbench 等于绕过网关
 | OAuth 回调 `invalid_request: Redirect URI ... not registered` | 客户端登记的回调与 workbench 发送的不一致 | 用 `rag-store-seed-client` 重新登记 |
 | `403 ... no read access to milvus_database 'apptest_database'` | 未授权，或授权时使用了 `apptest-database` | 以下划线形式授权 |
 | `403 ... no read access to bucket 'x'` | 该桶未授权给此账号 | 添加 `bucket` 授权 |
+| 预签名调用返回 200 但没有 `url` | 当前账号是 `member`，模板隐藏了 `url` | 见第 6 节：改用内联，或为 `member` 放开 `url` 字段；不要改用 `admin` 账号 |
 | `502 upstream_error` | 网关到后端不通 | 在网关机查看 `/v1/health` |
 | 大文件下载失败 | workbench 无法连接 MinIO `9000` | 放通 9000，或调大内联上限 |
 | token 每小时失效 | access token TTL 为 3600 秒 | 实现 refresh（30 天），不要延长 access 有效期 |
