@@ -30,7 +30,7 @@ rag_store/                 该仓库根目录
   docs/TUI功能说明.md       运维终端的操作手册
   docs/rag-workbench接入方法.md  rag-workbench 接入 Milvus / MinIO / Neo4j
   docs/MinIO直连方案.md     大对象上传：预签名、直连与独立项目边界
-  docs/RAG-WORKBENCH-API-FEEDBACK.md  workbench 联调反馈与处理结论
+  docs/RAG-WORKBENCH-API-FEEDBACK.md  workbench 联调反馈：当前状态、记录格式与越权裁决
   docs/store_token.py      无浏览器取 token 的脚本（标准库，不进镜像）
   tests/                   进程内契约测试（不需要 Milvus / MinIO / Neo4j）
   Dockerfile               两阶段构建，非 root，/data 卷
