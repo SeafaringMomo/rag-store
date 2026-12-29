@@ -711,6 +711,13 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
     async def endpoint(request: Request) -> Response:
         import time
 
+        from rag_store.sdk import logging_setup
+
+        # Scope the caller's request id onto this request's log records, so a
+        # store's "Milvus vectors written" line can be joined to the access
+        # line for the same call. Empty when the caller sent none, and the
+        # field is then omitted rather than logged as an empty string.
+        logging_setup.bind_request_id(request.headers.get("x-request-id", ""))
         started = time.perf_counter()
         ctx: RestContext = request.app.state.rest
         caller = _caller(request)

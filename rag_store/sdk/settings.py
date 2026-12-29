@@ -28,6 +28,9 @@ from dotenv import load_dotenv
 #: error, not a third mode.
 AUTH_MODES = ("dev", "oauth")
 TLS_MODES = ("off", "auto", "manual")
+#: Levels the gateway's own logger accepts. `NOTSET` is deliberately absent:
+#: it inherits the root level and reads as "whatever happened to be set".
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
 def _env(name: str, default: str = "") -> str:
@@ -117,6 +120,12 @@ class Settings:
     # Soft rate limiting lives in SQLite beside the audit trail. Off by default
     # for a single-user deployment, where a quota would be noise.
     rate_limit_enabled: bool = _bool("RAG_STORE_RATE_LIMIT_ENABLED", False)
+    # Level for the gateway's own logger (and uvicorn's). The app's `logger.info`
+    # lines — "gateway ready", "oauth tokens issued", each write — were emitted
+    # but never shown, because nothing configured a handler; they are the
+    # operational record an operator actually wants, so INFO is the default
+    # rather than WARNING. See `rag_store.sdk.logging_setup`.
+    log_level: str = _env("RAG_STORE_LOG_LEVEL", "INFO")
     # Binding a non-loopback interface is allowed only when explicitly opted in:
     # the gateway terminates bearer tokens and an unencrypted consent form, so
     # container deployments must put TLS in front. See `gateway.main` for the
@@ -221,6 +230,12 @@ class Settings:
         if tls == "manual" and not (self.tls_cert and self.tls_key):
             raise ValueError(
                 "RAG_STORE_TLS=manual requires RAG_STORE_TLS_CERT and RAG_STORE_TLS_KEY")
+
+        level = self.log_level.strip().upper()
+        if level not in LOG_LEVELS:
+            raise ValueError(
+                f"RAG_STORE_LOG_LEVEL={self.log_level!r} is not a known level; "
+                f"expected one of: {', '.join(LOG_LEVELS)}")
 
 
 def load_settings() -> Settings:

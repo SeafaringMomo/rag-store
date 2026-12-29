@@ -286,7 +286,7 @@ def test_module_entry_starts_the_server(monkeypatch) -> None:
     started = {}
 
     def fake_run(app, host, port, **kwargs):
-        started.update(started=True, host=host, port=port)
+        started.update(started=True, host=host, port=port, **kwargs)
         raise SystemExit(0)          # stop before binding a socket
 
     monkeypatch.setattr(uvicorn, "run", fake_run)
@@ -306,6 +306,9 @@ def test_module_entry_starts_the_server(monkeypatch) -> None:
         runpy.run_module("rag_store.gateway.main", run_name="__main__")
 
     assert started["started"] is True
+    # uvicorn must not configure logging itself: `main()` installs the JSON
+    # handler, and letting uvicorn add its own would print every line twice.
+    assert started["log_config"] is None
 
 
 def test_an_unknown_auth_mode_refuses_to_start(tmp_path) -> None:

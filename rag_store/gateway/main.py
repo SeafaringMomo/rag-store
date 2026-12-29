@@ -530,14 +530,23 @@ def main() -> None:
     """`rag-store` entry point."""
     import uvicorn
 
+    from rag_store.sdk import logging_setup
+
     settings = load_settings()
+    # Before anything logs: `build_app` and `_ssl_files` both emit records, and
+    # with no handler installed the INFO ones are dropped outright. uvicorn is
+    # told not to configure logging itself (`log_config=None`), so the JSON
+    # handler installed here is the only one — otherwise uvicorn would add its
+    # own plain `INFO: ...` handlers on top and every access line print twice.
+    logging_setup.configure(settings.log_level)
     app = build_app(settings)
     ssl = _ssl_files(settings)
-    if ssl is None:
-        uvicorn.run(app, host=settings.gateway_host, port=settings.gateway_port)
-    else:
-        uvicorn.run(app, host=settings.gateway_host, port=settings.gateway_port,
-                    ssl_certfile=ssl[0], ssl_keyfile=ssl[1])
+    kwargs: dict[str, object] = {"host": settings.gateway_host,
+                                 "port": settings.gateway_port,
+                                 "log_config": None}
+    if ssl is not None:
+        kwargs["ssl_certfile"], kwargs["ssl_keyfile"] = ssl
+    uvicorn.run(app, **kwargs)
 
 
 if __name__ == "__main__":
