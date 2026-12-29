@@ -359,3 +359,54 @@ def test_client_registration_reaches_the_backend_the_gateway_reads(pg, tmp_path)
     assert OAuthStore(settings.database(oauth_database(settings))).get_client("wb")
     # And nothing leaked into a SQLite file beside the audit trail.
     assert not oauth_database(settings).exists()
+
+
+# ------------------------------------------------- shared backend (pool reuse)
+def test_one_url_and_schema_share_one_backend(pg_url) -> None:
+    """`database_for` must return the same handle, not a fresh pool per call.
+
+    Each handle opens its own pool (min 1, max 8). A fresh handle per store
+    meant one `rest_context` held two pools for the same database and the
+    `/v1/oauth/clients` route built a third on every request; the live
+    connection count then drifted with traffic instead of staying bounded.
+    """
+    from rag_store.sdk.database import database_for, reset_backends
+
+    reset_backends()
+    try:
+        first = database_for(Path("/tmp/x"), url=pg_url, schema="shared_pool_a")
+        second = database_for(Path("/tmp/y"), url=pg_url, schema="shared_pool_a")
+        other = database_for(Path("/tmp/z"), url=pg_url, schema="shared_pool_b")
+
+        assert first is second
+        # A different schema is a different table set and must not share.
+        assert other is not first
+    finally:
+        reset_backends()
+
+
+def test_sqlite_is_not_shared_by_path(pg_url=None) -> None:
+    """SQLite stays per-path: the file is cheap to open, and a shared handle
+    would serialise unrelated callers on one connection."""
+    from rag_store.sdk.database import database_for
+
+    a = database_for(Path("/tmp/same.sqlite3"), url="")
+    b = database_for(Path("/tmp/same.sqlite3"), url="")
+
+    assert a is not b
+
+
+def test_reset_backends_closes_and_forgets(pg_url) -> None:
+    from rag_store.sdk.database import database_for, reset_backends
+
+    reset_backends()
+    backend = database_for(Path("/tmp/x"), url=pg_url, schema="reset_pool_a")
+    with backend.connection() as conn:
+        conn.execute("select 1 as n").fetchone()
+
+    reset_backends()
+
+    assert backend._pool is None
+    replacement = database_for(Path("/tmp/x"), url=pg_url, schema="reset_pool_a")
+    assert replacement is not backend
+    reset_backends()

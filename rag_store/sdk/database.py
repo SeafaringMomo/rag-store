@@ -228,11 +228,49 @@ def safe_identifier(name: str) -> str:
     return value
 
 
+#: One `PostgresDatabase` per `(url, schema)`, keyed here so every store that
+#: asks for the same backend shares one connection pool.
+#:
+#: `database_for` used to build a fresh handle on every call, and each handle
+#: opens its own pool (min 1, max 8). One `rest_context` therefore held two
+#: pools for the same database, and `/v1/oauth/clients` built a third *per
+#: request*. The pools were reclaimed only when the handle was garbage
+#: collected, so the live connection count drifted with traffic instead of
+#: staying at what one pool allowed.
+#:
+#: The key includes the schema because two schemas in one database are two
+#: isolated sets of tables that must not share a `search_path`.
+_BACKENDS: dict[tuple[str, str], "PostgresDatabase"] = {}
+
+
+def reset_backends() -> None:
+    """Close and forget every shared backend.
+
+    For tests and for a process that re-reads settings: it keeps one suite's
+    pool out of the next, and lets a changed URL take effect. Nothing in the
+    running gateway calls it — a gateway keeps its pool for its lifetime.
+    """
+    for backend in list(_BACKENDS.values()):
+        backend.close()
+    _BACKENDS.clear()
+
+
 def database_for(path: Path | str, *, url: str = "",
                  schema: str = "ragstore") -> Any:
-    """PostgreSQL when a URL is configured, else SQLite at `path`."""
+    """PostgreSQL when a URL is configured, else SQLite at `path`.
+
+    With a URL the handle is shared per `(url, schema)`: PostgreSQL's pool is
+    the thing worth keeping, and every store in the process talks to the same
+    schema. SQLite stays per-path — the file is cheap to open and a shared
+    connection would serialise unrelated callers.
+    """
     if url:
-        return PostgresDatabase(url, schema)
+        key = (url, schema)
+        backend = _BACKENDS.get(key)
+        if backend is None:
+            backend = PostgresDatabase(url, schema)
+            _BACKENDS[key] = backend
+        return backend
     return SQLiteDatabase(path)
 
 
