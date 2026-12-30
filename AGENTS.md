@@ -49,8 +49,8 @@ The repository has its own virtualenv in `.venv` (create with `uv venv --python
 `.venv/bin/python`.
 
 ```bash
-.venv/bin/python -m pytest tests -q              # full suite (~18 s)
-.venv/bin/python -m pytest tests/test_x.py       # one file
+.venv/bin/python -m pytest tests/test_x.py       # one file (after a change)
+.venv/bin/python -m pytest tests -q              # full suite (~25 s)
 .venv/bin/python -m rag_store.gateway.main       # the gateway (or `rag-store`)
 docker build -t rag-store .                      # the deployable artifact
 ```
@@ -107,7 +107,20 @@ removed: a container must not depend on another application's database. The old
 module import and `Settings` is a frozen dataclass, so tests monkeypatch a
 whole settings object rather than individual attributes.
 
-**The audit trail lives in SQLite, never the text.** Every REST request and
+**The gateway's own state has one schema, two backends.** Audit, users, grants,
+quotas and OAuth live behind `rag_store.sdk.database`: SQLite by default, or one
+PostgreSQL schema when `RAG_STORE_DATABASE_URL` is set. The stores write SQLite
+dialect; the PostgreSQL connection translates `?` to `%s` and the DDL rewrites
+`AUTOINCREMENT`, so there is one copy of every statement. A new statement must
+work on both: qualify a column in an `ON CONFLICT ... DO UPDATE` (PostgreSQL
+calls it ambiguous otherwise), read `SELECT COUNT(*)` by an alias rather than by
+position, and never rely on a bare `REAL` staying a double — SQLite's `REAL` is
+an 8-byte double, PostgreSQL's is float4, and a Unix timestamp near 1.8e9 is
+then rounded to 128-second granularity, which made a freshly issued device code
+read as expired. The DDL translation maps `REAL` to `DOUBLE PRECISION`.
+`DatabaseError` is the one exception type both backends raise.
+
+**The audit trail holds identifiers, never the text.** Every REST request and
 `tools/call` is written to `RAG_STORE_AUDIT_DATABASE` with its route/tool name
 and outcome, never the object body or chunk text. In a container this file and
 the OAuth store live on the `/data` volume — losing them loses every token.
@@ -163,10 +176,43 @@ implemented quietly:
 
 ## Testing
 
-- Tests live under `tests/`, mirroring the module under test. Add a regression
-  pin for every bug fix.
+### Layout: one file per module, splits when a file outgrows one concern
+
+- Tests live under `tests/`, mirroring the module under test: one file per
+  module, named `test_<module>_<aspect>.py` when a module has more than one
+  aspect worth isolating (e.g. `test_object_service.py`, `test_mcp_object.py`).
+- A file that covers several unrelated concerns is split, not appended to. The
+  split follows the sections the file already has (auth / vector / object /
+  graph / audit), because a reader looking for "the graph tests" should not have
+  to scan 1200 lines of vector tests to find them.
+- Shared fixtures live in a `conftest.py` beside the files that use them, never
+  imported from another test module by path.
+
+### Running: only the tests the change can affect
+
+After a code change, run the file(s) that cover the changed module, not the
+whole suite:
+
+```bash
+.venv/bin/python -m pytest tests/test_vector_service.py -q      # one module
+.venv/bin/python -m pytest tests/test_access_control.py -q      # one aspect
+.venv/bin/python -m pytest tests -q -k "search or radius"       # one behaviour
+```
+
+The full suite (`.venv/bin/python -m pytest tests -q`, ~30 s) is for a change
+that crosses modules, before a commit that will be pushed, or when the narrow
+run passes but you suspect a wider interaction.
+
+- A change to a shared piece — `rag_store/sdk/`, `rag_store/gateway/main.py`,
+  the route wrapper, `settings` — is a cross-module change: run the whole suite.
+- A change to one backend module runs that module's file plus the REST file,
+  since the REST routes are what call it.
+
+### What a test must do
+
 - Contract tests with fakes: the Milvus / MinIO services and the Neo4j driver are
-  stubbed, so the suite needs no live storage.
+  stubbed, so the suite needs no live storage. PostgreSQL cases are skipped
+  without `RAG_STORE_TEST_PG_URL`.
 - `test_api_document_lists_every_route` keeps `docs/API.md` and the
   `/v1` route table in step — a route added to one without the other fails.
 - Every test must assert an observable outcome and must be able to fail.

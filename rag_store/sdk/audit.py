@@ -1,18 +1,24 @@
 """Append-only audit log for MCP tool calls.
 
-One row per call, in its own SQLite file so audit retention policy never has to
+One row per call, in the gateway's own database so audit retention never has to
 touch the workbench ledger. Bodies are never recorded — only identifiers, sizes
 and timings — so the audit trail can be shared without leaking documents.
+
+The backend is whatever `rag_store.sdk.database` selected: SQLite by default,
+PostgreSQL when `RAG_STORE_DATABASE_URL` is set. The SQL below is written in
+SQLite's dialect and translated on the PostgreSQL path, so there is one copy of
+it.
 """
 from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+from rag_store.sdk.database import Database, DatabaseError, as_database
 
 logger = logging.getLogger(__name__)
 
@@ -40,23 +46,23 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_tool ON audit_log(server, tool);
 
 
 class AuditLog:
-    def __init__(self, database: Path):
-        self.database = Path(database)
+    """`database` is a path (SQLite) or a `Database`; the path form is kept for
+    the callers and tests that predate the seam."""
+
+    def __init__(self, database: Path | Database):
+        self.database = as_database(database)
         self._ready = False
 
     @contextmanager
-    def connection(self) -> Iterator[sqlite3.Connection]:
-        self.database.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.database, timeout=5)
-        conn.row_factory = sqlite3.Row
-        try:
+    def connection(self) -> Iterator[Any]:
+        with self.database.connection() as conn:
             if not self._ready:
-                conn.executescript(_SCHEMA)
+                # `executescript` exists on both connection wrappers: SQLite's
+                # own, and the PostgreSQL one, which splits the script because
+                # psycopg takes one statement per execute.
+                conn.executescript(self.database.ddl(_SCHEMA))
                 self._ready = True
             yield conn
-            conn.commit()
-        finally:
-            conn.close()
 
     def record(self, *, server: str, tool: str, status: str, latency_ms: int,
                request_id: str = "", client_id: str = "", subject: str = "",
@@ -73,7 +79,7 @@ class AuditLog:
                     "INSERT INTO audit_log(created_at,request_id,server,tool,client_id,"
                     "subject,scope,target,status,latency_ms,bytes_in,bytes_out,error,detail) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
-        except sqlite3.Error as exc:
+        except DatabaseError as exc:
             # Audit must never break a tool call; fall back to the application log.
             logger.error("audit write failed tool=%s error=%s", tool, exc)
 

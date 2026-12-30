@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_mcp_rest import settings_for
+from tests.conftest import settings_for
 
 
 def _settings(tmp_path: Path, **overrides):

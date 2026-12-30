@@ -24,6 +24,10 @@ def settings_for(tmp_path: Path, **overrides) -> Settings:
         presign_ttl=900, service_version="test", rest_enabled=True,
         mcp_enabled=False,
         audit_database=tmp_path / "audit.sqlite3",
+        # Pinned empty: `Settings` reads `.env` at import, so a checkout
+        # configured for PostgreSQL would otherwise point the test suite at
+        # the deployment's own database.
+        database_url="", database_schema="ragstore",
         milvus_uri="", milvus_token="", milvus_database="",
         milvus_collection="c", minio_endpoint="", minio_access_key="",
         minio_secret_key="", minio_bucket="b", minio_secure=False,
@@ -219,6 +223,53 @@ def test_delete_node_detaches_so_no_dangling_edges_remain(graph) -> None:
     assert "DETACH DELETE" in query
 
 
+# ------------------------------------------------- delete by source
+def test_delete_by_source_matches_the_property_and_scopes_the_label(graph) -> None:
+    """One statement removes the nodes and their incident edges.
+
+    The property is bound, never interpolated, and both the node and the far
+    end of the edge stay inside the workspace label — a source id from another
+    workspace must not be reachable through a shared edge.
+    """
+    store, driver = graph
+    store.delete_by_source("doc1")
+    query, params = driver.log[-1]
+    assert "n.source_id = $source_id" in query, query
+    assert params["source_id"] == "doc1"
+    assert query.count(":`base`") == 2, query      # nodes and edge far end
+    assert "DETACH DELETE" in query
+    # `count(r)` after the delete would count survivors; the sizes come from
+    # the collected lists.
+    assert "size(doomed)" in query and "size(rels)" in query, query
+
+
+def test_delete_by_source_reports_the_counts(graph) -> None:
+    store, driver = graph
+
+    class _Rec(dict):
+        pass
+
+    driver.session_obj._single = _Rec(nodes=3, edges=2)
+    payload = store.delete_by_source("doc1")
+    assert payload == {"workspace": "base", "source_id": "doc1",
+                       "nodes_deleted": 3, "edges_deleted": 2}
+
+
+def test_delete_by_source_refuses_an_empty_id(graph) -> None:
+    store, driver = graph
+    with pytest.raises(GraphStoreError):
+        store.delete_by_source("   ")
+    assert driver.log == []
+
+
+def test_delete_by_source_uses_the_requested_workspace_label(graph) -> None:
+    store, driver = graph
+    store.delete_by_source("doc1", workspace="lightrag")
+    query, _ = driver.log[-1]
+    assert ":`lightrag`" in query
+    assert ":`base`" not in query
+
+
 # -------------------------------------------------------------- health
 def test_health_reports_error_without_a_uri(tmp_path) -> None:
     store = GraphStore(settings_for(tmp_path, neo4j_uri=""), driver=FakeDriver())
@@ -346,3 +397,99 @@ def test_search_results_are_ordered_so_a_repeat_call_is_stable(graph) -> None:
 
     query, _params = driver.log[-1]
     assert "ORDER BY entity_id" in query, query
+
+
+# -------------------------------- workbench feedback, 2026-12-25 round
+def test_a_request_workspace_is_escaped_like_the_configured_one(tmp_path) -> None:
+    """`?workspace=` reaches Cypher as a label, so it gets the same escaping.
+
+    It is caller-supplied now, which makes the escaping a security boundary
+    rather than a hygiene rule about configuration.
+    """
+    driver = FakeDriver()
+    store = GraphStore(settings_for(tmp_path), driver=driver)
+
+    store.list_nodes(limit=1, workspace="evil` OR 1=1 //")
+
+    query, _params = driver.log[-1]
+    assert "`evil`` OR 1=1 //`" in query
+    assert query.count("`") == 4
+
+
+def test_an_absent_workspace_falls_back_to_the_configured_one(graph) -> None:
+    store, driver = graph
+
+    store.list_nodes(limit=1)
+
+    query, _params = driver.log[-1]
+    assert "`base`" in query
+
+
+def test_health_counts_edges_inside_the_label() -> None:
+    """The edge match carries the label on both ends.
+
+    Without it the count was the database's `:DIRECTED` total while the node
+    count was the workspace's, so the two numbers described different graphs.
+    """
+    driver = FakeDriver()
+    store = GraphStore(settings_for(Path("/tmp")), driver=driver)
+
+    class _Rec(dict):
+        pass
+
+    driver.session_obj._single = _Rec(nodes=2, edges=1)
+    store.health()
+
+    query = next(q for q, _ in driver.log if "count(n) AS nodes" in q)
+    assert "OPTIONAL MATCH (a:`base`)-[r:DIRECTED]-(b:`base`)" in query
+    assert "WHERE a <> b" in query
+
+
+def test_neighbors_does_not_walk_into_another_label(graph) -> None:
+    """The far end of a traversal is labelled, so a hop stays in the workspace."""
+    store, driver = graph
+
+    store.neighbors("a")
+
+    query, _params = driver.log[-1]
+    assert "-(m:`base`)" in query
+
+
+def test_degree_order_counts_within_the_workspace(graph) -> None:
+    store, driver = graph
+
+    store.list_nodes(order="degree", limit=3)
+
+    query, _params = driver.log[-1]
+    assert "count(DISTINCT r) AS degree" in query
+    assert "ORDER BY degree DESC, n.entity_id ASC" in query
+    # The degree match is scoped on both ends.
+    assert "(n)-[r:DIRECTED]-(m:`base`)" in query
+
+
+def test_degree_order_reports_no_cursor(graph) -> None:
+    """A cursor over a different order would silently skip rows."""
+    store, driver = graph
+    driver.session_obj._rows = [{"n": _Node({"entity_id": f"n{i}"})} for i in range(4)]
+
+    payload = store.list_nodes(order="degree", limit=2)
+
+    assert payload["truncated"] is True
+    assert payload["next_cursor"] is None
+
+
+class _Node:
+    """Minimal node for `_node_payload`: a label set and a property map."""
+
+    def __init__(self, props: dict):
+        self._props = props
+        self.labels = {"base"}
+
+    def __iter__(self):
+        return iter(self._props.items())
+
+    def keys(self):
+        return self._props.keys()
+
+    def __getitem__(self, key):
+        return self._props[key]

@@ -75,6 +75,10 @@ Authorization: Bearer <access_token>
 每个路由声明它需要的 scope（见第 5 节各表），由网关在进入 handler 前校验，
 被拒绝的请求不会触碰任何后端。
 
+scope 之外还有资源授权一层：`member` 必须对目标 database / bucket 显式授权，
+`admin` 不受其约束。两层都通过才抵达后端；失败时的响应体与 `detail` 见
+[`权限说明.md`](权限说明.md) 第 3 节。
+
 ### 2.4 错误响应
 
 所有错误——**包括 `401`**——都是同一个结构，客户端只需一个解析分支：
@@ -98,8 +102,9 @@ WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://10.63
 
 | HTTP | `error` | 含义 |
 | --- | --- | --- |
+| `400` | `invalid_request` | 缺少必填参数，例如普通成员未指定 `?database=` / `?bucket=` |
 | `401` | `invalid_token` | 无 token，或 token 无效/过期 |
-| `403` | `insufficient_scope` | token 缺少所需 scope |
+| `403` | `insufficient_scope` | token 缺少所需 scope，或该账号对目标资源无授权 |
 | `404` | `not_found` | 未知路径，或目标实体/对象/bucket/集合不存在 |
 | `413` | `payload_too_large` | 对象超过内联上限，改用预签名 GET |
 | `422` | `invalid_request` | 参数不合法（含向量维度不符、key 非法、长度不符） |
@@ -120,7 +125,7 @@ WWW-Authenticate: Bearer error="invalid_token", resource_metadata="https://10.63
 }
 ```
 
-先 `POST` 那个 `presign_endpoint` 拿到 URL，再直接向 MinIO 取字节。
+先 `POST` 该 `presign_endpoint` 取得 URL，再直接向 MinIO 取字节。
 
 每个响应都回带请求侧传入的 `x-request-id`（没有则为空串），可用于对账审计。
 
@@ -161,7 +166,9 @@ POST /token
 ```
 
 - **刷新**：`POST /token` + `grant_type=refresh_token`，旧 refresh token 立即失效（轮换）。
-- **撤销**：`POST /revoke`。
+- **撤销**：`POST /revoke`（RFC 7009），`token` + `client_id` 即可；公开客户端
+  无需 `client_secret`。未知或不属于该 client 的 token 仍返回 `200`，
+  `client_id` 未登记返回 `401 unauthorized_client`。
 - **动态注册关闭**：client 由部署方预置，把 `client_id`、`redirect_uri`、允许的 scope 交给运维。
 
 > `code` 是先校验、后消费：PKCE 或 redirect 校验失败时 code 仍可重试，
@@ -323,13 +330,19 @@ GET /v1/health          # rag:read
               "buckets": ["apptest-bucket"], "error": null },
   "graph":  { "status": "connected", "uri": "bolt://10.63.59.6:7687",
               "database": "neo4j", "workspace": "base",
-              "node_count": 2, "edge_count": 1792, "error": null }
+              "node_count": 2, "edge_count": 1,
+              "workspaces": ["base", "lightrag"], "error": null }
 }
 ```
 
+`graph.node_count` 与 `graph.edge_count` 都是**本 workspace** 的计数（同一个标签），
+与 `GET /v1/graph/nodes` / `edges` 的总数一致。早期版本里 `edge_count` 统计的是全库
+`:DIRECTED` 关系，会在本 workspace 只有 1 条边时报出全库的约 293 条。`workspaces`
+列出本库现有的全部标签，用于发现"写入端与网关的 workspace 不一致"。
+
 整体 `status` 只有在三个后端都连通时才是 `connected`。单个后端不可达仍返回
 `200`，在对应字段给出 `error`，运维据此定位是哪一个。`object.bucket_ready`
-表示配置的 bucket 是否已存在——健康检查只读，不会替你创建它。
+表示配置的 bucket 是否已存在。健康检查为只读，不会创建 bucket。
 
 另有 `GET /healthz`（免鉴权，仅网关自身存活与配置）和 `GET /metrics`（Prometheus）。
 
@@ -347,6 +360,9 @@ GET /v1/health          # rag:read
 ```json
 { "names": ["docs"], "database": "default" }
 ```
+
+`database` 是**本次实际查询的库**，由 `?database=` 决定（缺省为配置的默认库）。
+普通成员应据此核对响应来自它被授权的那个库，而不是配置里的默认库。
 
 创建 / 校验（幂等）——新建返回 `201`，已存在返回 `200`；维度不一致返回 `422`，
 **不会**改写已有集合：
@@ -465,6 +481,9 @@ POST /v1/vector/chunks/search      # rag:read
   接近，供按 LightRAG 约定比较的调用方使用。两者同时返回，语义方向各自固定。
 - `chunks_list` 的读回不是相似度检索，其 `distance` 为 `null`。
 - 请求里出现未定义参数（例如 `output_fields`）返回 `422` 并点名该字段。
+- `query_vector` 的维度必须与集合创建时的维度一致；不一致返回 `422`，`message`
+  给出两边的维度（例如 `query_vector has dimension 3; collection 'docs' was
+  created with 4`）。这是调用方的错误，不是后端故障，因此不是 `502`。
 - `page` / `section` 解析不到时为 `null`，不报错。
 - `filter` 是 Milvus 布尔表达式，**只用于过滤，不承担鉴权**。
 
@@ -583,6 +602,15 @@ POST /v1/objects/documents/d1/a.pdf/presign
 
 `expires_in` 范围 60–604800 秒，缺省用 `RAG_STORE_PRESIGN_TTL`。
 
+`url` 是可直接读取字节的凭据，**对普通成员默认不返回**：`member` 调用该接口
+得到 200，但响应中没有 `url` 字段（`admin` 正常返回）。普通成员因此无法走预签名
+直连，只能经 `GET /v1/objects/{key}` 读内联内容。要允许某个 member 直连，用
+`field_policies` 表放开 `bucket` 资源的 `url` 字段，见
+[`权限说明.md`](权限说明.md) 第 5.1 节。
+
+对象列举的 `limit` 取值 1–1000，超界返回 `422 invalid_request`（与按前缀删除的
+5000 上限不同）。
+
 **写操作不会创建 bucket。** `PUT /v1/objects/{key}?bucket=` 与
 `POST /v1/objects/{key}/presign`（`method=PUT`）都要求目标 bucket 已存在；
 写一个不存在的 bucket（包括缺省 bucket 尚未创建时）返回 `404 not_found`，
@@ -609,7 +637,7 @@ POST /v1/objects/buckets
 ```
 
 `bucket` 也可以放在查询串里（`POST /v1/objects/buckets?bucket=documents`），与
-其它对象路由一致；body 和查询串同时给出且不一致时返回 `422`，不会替你挑一个。
+其它对象路由一致；body 与查询串同时给出且不一致时返回 `422`，不代为选择。
 
 **没有删除 bucket 的路由。** `/v1/objects/buckets/<name>` 是 bucket 管理的保留
 命名空间，`DELETE`/`PUT`/`GET` 落在它上面返回 `400 invalid_request` 并说明原因
@@ -644,17 +672,37 @@ DELETE /v1/objects?prefix=conversions/d1/&limit=1000
 
 | 方法 | 路径 | scope | 说明 |
 | --- | --- | --- | --- |
-| `GET` | `/v1/graph/health` | `rag:read` | 连通性与本 workspace 计数 |
-| `GET` | `/v1/graph/nodes?entity_type=&cursor=&limit=` | `rag:read` | 按 `entity_id` 排序分页 |
+| `GET` | `/v1/graph/health` | `rag:read` | 连通性、本 workspace 计数与可见 workspace 列表 |
+| `GET` | `/v1/graph/nodes?entity_type=&cursor=&limit=&order=` | `rag:read` | 分页；`order=entity_id`（默认）或 `degree` |
 | `POST` | `/v1/graph/nodes` | `rag:write` | 批量 merge 节点 |
-| `GET` | `/v1/graph/nodes/{entity_id}` | `rag:read` | 单个实体；不存在 `404` |
-| `DELETE` | `/v1/graph/nodes/{entity_id}` | `rag:write` | 删除实体及其所有边 |
-| `GET` | `/v1/graph/nodes/{entity_id}/neighbors` | `rag:read` | 邻接关系及方向 |
-| `GET` | `/v1/graph/nodes/{entity_id}/subgraph` | `rag:read` | N 跳子图 |
+| `GET` | `/v1/graph/node?entity_id=` | `rag:read` | 单个实体；不存在 `404` |
+| `DELETE` | `/v1/graph/node?entity_id=` | `rag:write` | 删除实体及其所有边 |
+| `GET` | `/v1/graph/node/neighbors?entity_id=` | `rag:read` | 邻接关系及方向 |
+| `GET` | `/v1/graph/node/subgraph?entity_id=&depth=` | `rag:read` | N 跳子图 |
+| `GET` | `/v1/graph/nodes/{entity_id}` | `rag:read` | 同上，路径写法（`entity_id` 不含 `/` 时） |
+| `DELETE` | `/v1/graph/nodes/{entity_id}` | `rag:write` | 同上，路径写法 |
+| `GET` | `/v1/graph/nodes/{entity_id}/neighbors` | `rag:read` | 同上，路径写法 |
+| `GET` | `/v1/graph/nodes/{entity_id}/subgraph` | `rag:read` | 同上，路径写法 |
 | `GET` | `/v1/graph/edges?cursor=&limit=` | `rag:read` | 关系分页 |
 | `POST` | `/v1/graph/edges` | `rag:write` | 批量 merge 关系（无向） |
 | `DELETE` | `/v1/graph/edges?source=&target=` | `rag:write` | 删除一条关系，任意一端命名均可 |
+| `DELETE` | `/v1/graph/source/{source_id}?workspace=` | `rag:write` | 删除某文档贡献的全部实体及其边 |
 | `GET` | `/v1/graph/search?q=&limit=` | `rag:read` | `entity_id` / `description` 子串匹配 |
+
+**`entity_id` 含 `/` 时用查询参数写法。** LightRAG 的 `entity_id` 来自文档名，
+可以含 `/`（例如 `Docs/Features.Md`）。路径写法里的 `%2F` 会被解码成路径分隔符，
+于是 `/v1/graph/nodes/Docs/Features.Md` 变成一段更长的路径，匹配不到路由。这时用
+`/v1/graph/node?entity_id=Docs%2FFeatures.Md`（查询串里的 `/` 原样传递）。
+两种写法语义相同，路径写法在 id 不含 `/` 时更简洁。`entity_id` 为空时返回 `400`。
+
+**`?workspace=` 与 `?database=` 并列。** 每个图接口都接受 `?workspace=`，缺省用网关
+配置的 workspace（`NEO4J_WORKSPACE` / `KB_NEO4J_WORKSPACE`，留空为 `base`）。这是
+让一个网关服务多个应用的图命名空间：客户端按自己的 workspace 读写，而不是依赖
+网关进程的配置。workspace 是数据库内的标签，**不越过 database 级的资源授权**——
+`?database=` 决定能打开哪个库，`?workspace=` 只在该库的标签之间选择。
+
+**未知查询参数返回 `422` 并点名**，与请求体拒绝未定义字段一致：传了未实现的
+参数（例如旧版本下拼错的 `order`）不会被静默忽略。
 
 写入节点（幂等 merge）：
 
@@ -689,6 +737,28 @@ DELETE /v1/graph/edges?source=杭州&target=阿里巴巴
 ```json
 { "workspace": "base", "removed": 1 }
 ```
+
+删除某文档贡献的全部实体（按来源删除）：
+
+```
+DELETE /v1/graph/source/d1?workspace=base
+```
+
+```json
+{ "workspace": "base", "source_id": "d1",
+  "nodes_deleted": 12, "edges_deleted": 8 }
+```
+
+- 删除**所有** `source_id` 属性等于该值的节点，以及与它们相连的全部边（包括
+  连向其它来源的边）。节点与边在一条 Cypher 语句内删除，不存在「节点已删、
+  边还挂着」的中间状态。
+- 匹配限定在本次 `?workspace=` 指定的标签内；不会经共享边删到其它 workspace。
+- **空结果是 `200`，计数为零**，不是 `404`：该文档可能从未产出实体，也可能已经
+  删过。删除因此可以安全重试。
+- 这是删除文档时的推荐做法：`DELETE /v1/graph/node?entity_id=` 需要调用方先知道
+  每个实体 id，而节点列表是分页的，扫描全图再逐个删可能中途截断却报告成功。
+- `source_id` 允许 `/`（LightRAG 由文档名派生），路径段里的 `%2F` 会被解码后使用。
+  长度上限 255，不允许控制字符与反引号。
 
 读取单个实体：
 
@@ -747,10 +817,21 @@ GET /v1/graph/search?q=Probe&limit=20      # rag:read
 
 - `depth`：1–3，默认 1（变长 Cypher 的展开量随深度快速增长）。
 - `limit`：列举默认 100、上限 1000；`subgraph` 默认 200、上限 1000。
-- 分页用游标：`next_cursor` 非空时原样回传。
-- **workspace 隔离**：`NEO4J_WORKSPACE` 或 `KB_NEO4J_WORKSPACE` 决定节点标签，
-  留空即 LightRAG 的默认 `base`。**必须与查询端一致**，否则网关读写的是一张
-  应用永远看不到的图。
+- 分页用游标：`next_cursor` 非空时原样回传；`order=degree` 例外，见下一节。
+- `order=degree`：`GET /v1/graph/nodes?order=degree` 按本 workspace 内的连接数倒序，
+  `entity_id` 作次序键。它**不返回游标**（度数不在 `entity_id` 索引里，按索引续页会
+  静默漏行），`truncated` 表示是否还有更多；需要更多时提高 `limit`（上限 1000）或
+  按 `entity_type` 收窄。
+- **整图没有单独入口**：整图 = 翻页列举 `nodes` 与 `edges` 后由客户端组装。不提供
+  无起点的 `subgraph`，因为其返回量随图规模无界增长，与本接口"每个列表都有 `limit`
+  与 `truncated`"的约定冲突。
+- **workspace 选择**：节点的 workspace 标签由 `?workspace=` 指定，缺省为网关配置的
+  `NEO4J_WORKSPACE` / `KB_NEO4J_WORKSPACE`（留空即 LightRAG 的默认 `base`）。
+  一个网关可服务多个应用的图命名空间；写入端与读取端的 `?workspace=` 必须一致，
+  否则读到的是另一张图。`GET /v1/graph/health` 的 `workspaces` 列出本库现有的全部
+  标签，看到空图时先比对它。
+- **workspace 不越过 database 授权**：`?database=` 决定能打开哪个库，`?workspace=`
+  只在该库的标签之间选择；标签不会成为绕过资源授权的入口。
 
 ### 5.8 自身身份（`rag:read`）
 
@@ -772,8 +853,15 @@ GET /v1/me      # rag:read
 
 - `role` 为 `admin` 或 `member`；`rag:admin` 的 token 不会改变 `role`，两者
   是独立的一层。
-- `enabled=false` 表示 subject 存在但已被停用，此时的请求会在授权阶段被拒绝。
+- `enabled=false` 表示账号已被停用或已删除：除本接口外，它的请求一律返回
+  `403 insufficient_scope`（`detail.enabled` 为 `false`）。本接口仍可调用，
+  否则客户端无从得知 `403` 的原因是账号被停用而不是缺授权。
+- `grants` 是该 subject 的全部资源授权，按只读 / 读写区分；`admin` 不受其约束，
+  该列表通常为空。
 - 只返回调用者自己的授权，看不到其它账户。
+
+该接口只要求 `rag:read`，任何持有该 scope 的凭据均可调用；客户端据此判断一次
+`403` 是缺 scope、缺资源授权，还是账号已停用。
 
 ### 5.9 审计（`rag:admin`）
 
@@ -800,7 +888,9 @@ GET /v1/audit?limit=100&status=&tool=&server=&since=   # rag:admin
 - 过滤参数全部可选；`since` 用 ISO-8601 时间戳，`limit` 上限 1000。
 - **不回传 `detail`**：它可能含调用方数据；审计记录的是"发生了什么"，不是重放请求体。
 - **不记录内容**：从没有对象字节、chunk 文本或图谱描述进入这张表。
-- 该表位于 `RAG_STORE_AUDIT_DATABASE`（容器里是 `/data/audit.sqlite3`）。
+- 该表位于网关自身的数据库中：默认是 `RAG_STORE_AUDIT_DATABASE`（容器内为
+  `/data/audit.sqlite3`），配置 `RAG_STORE_DATABASE_URL` 后为同一 PostgreSQL
+  schema 中的 `audit_log` 表。见 [`配置说明.md`](配置说明.md) 第 3 节。
 
 ---
 
@@ -824,6 +914,8 @@ POST /v1/users
 
 - `role`：`admin` 可访问一切且绕过授权检查；`member` 只能访问被显式授权的资源。
 - `password` 仅在 `auth_mode=oauth` 时用于同意页登录；省略则保留原密码。
+- `enabled: false` 停用账号：已签发的 token 立即失效（除 `/v1/me` 外一律
+  `403`），且无法再登录取得新 token；`admin` 不豁免。
 - 不能删除自己（`422`），避免管理员把自己锁在外面。
 
 #### 授权
@@ -858,6 +950,7 @@ PUT /v1/users/workbench/quota
 
 - 超出返回 `429 too_many_requests`，带 `Retry-After` 头与 `detail.reset_at`。
 - `max_calls: 0` 表示不限制。
+- 仅当网关 `RAG_STORE_RATE_LIMIT_ENABLED=true` 时计数；关闭时保存的配额不生效。
 - 默认值与管理员豁免规则见 [`权限说明.md`](权限说明.md) 第 4 节。
 
 #### 响应字段策略
@@ -884,7 +977,8 @@ curl -X DELETE $BASE/v1/oauth/clients/workbench -H "Authorization: Bearer $ADMIN
 
 路由：`GET /v1/oauth/clients`、`PUT /v1/oauth/clients`、`DELETE /v1/oauth/clients/{client_id}`。
 
-**首次部署用本地命令**：登记客户端需要 `rag:admin`，而拿 token 又需要先有客户端。在跑网关的机器上直接写库，不在 HTTP 上开口子：
+**首次部署用本地命令**：登记客户端需要 `rag:admin`，而取得 token 又需要先有
+客户端。在运行网关的机器上直接写库，HTTP 上不开放该能力：
 
 ```bash
 rag-store-seed-client --client-id workbench \
@@ -892,13 +986,15 @@ rag-store-seed-client --client-id workbench \
   --scope rag:read --scope rag:write
 ```
 
-同样的 scope 校验，且会设 `token_endpoint_auth_method=none`（公开客户端 + PKCE）。
+与接口相同的 scope 校验；同时设置 `token_endpoint_auth_method=none`
+（公开客户端 + PKCE）。
 
 不在 `rag:read`/`rag:write`/`rag:admin` 内的 scope 返回 422。
 
 `auth_mode=dev` 时这些路由返回 **409**：客户端只对 OAuth 模式有意义。
 
-**scope 是上限，不是授予**。客户端拿到 `rag:write` 只意味着它*可以请求*写权限；用户仍须在同意页登录，且其角色与资源授权另行检查。
+**scope 是上限，不是授予**。客户端持有 `rag:write` 只表示它可以请求写权限；
+用户仍须在同意页登录，其角色与资源授权另行检查。
 
 ## 6. MCP 接口（兼容适配层）
 
@@ -962,6 +1058,7 @@ POST /mcp/graph         # 11 个工具
 | `graph_edges_upsert` | write | `edges` | — |
 | `graph_node_delete` | write | `entity_id` | — |
 | `graph_edge_delete` | write | `source`, `target` | — |
+| `graph_source_delete` | write | `source_id` | — |
 
 参数 JSON Schema 由 `tools/list` 返回；模型与 `/v1/openapi.json` 是同一批
 pydantic 定义。
@@ -1001,8 +1098,9 @@ pydantic 定义。
 | `POST /v1/graph/edges` | `graph_edges_upsert` |
 | `GET /v1/graph/search` | `graph_search` |
 | `DELETE /v1/graph/edges` | `graph_edge_delete` |
+| `DELETE /v1/graph/source/{source_id}` | `graph_source_delete` |
 
-REST 是完整的，MCP 是它的适配层。`tests/test_mcp_rest.py::
+REST 是完整的，MCP 是它的适配层。`tests/test_rest_auth.py::
 test_api_document_lists_every_route` 保证新增路由必须同步写进本文档。
 
 ### 6.3 MCP 错误语义

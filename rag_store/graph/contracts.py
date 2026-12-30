@@ -18,12 +18,24 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class GraphHealth(BaseModel):
+    """Connectivity plus counts, scoped to one workspace.
+
+    `node_count` and `edge_count` are both counted inside `workspace`'s label.
+    They used to be counted differently — nodes by label, edges across the whole
+    database — so a workspace with one edge reported 293 when the database held
+    that many in total. `workspaces` lists the labels the same query could see,
+    which is how a client notices that the workspace it writes with
+    (`lightrag`) is not the one the gateway defaults to (`base`).
+    """
+
     status: Literal["connected", "error"]
     uri: str = ""
     database: str = ""
     workspace: str = ""
     node_count: int = 0
     edge_count: int = 0
+    workspaces: list[str] = Field(default_factory=list,
+                                  description="Labels present in this database")
     error: str | None = None
 
 
@@ -183,3 +195,18 @@ class GraphWriteResult(BaseModel):
 class GraphDeleteResult(BaseModel):
     workspace: str
     removed: int = 0
+
+
+class GraphSourceDeleteResult(BaseModel):
+    """What `DELETE /v1/graph/source/{source_id}` removed.
+
+    Counts are the nodes that carried this `source_id` and the relationships
+    incident to them, both already deleted by the time this is built. An
+    empty result (`0`, `0`) is a successful no-op, not a `404`: the document
+    may never have produced entities, or may have been deleted before.
+    """
+
+    workspace: str
+    source_id: str
+    nodes_deleted: int = 0
+    edges_deleted: int = 0

@@ -29,6 +29,10 @@ def settings_for(tmp_path: Path, **overrides) -> Settings:
         max_body_bytes=8 * 1024 * 1024, max_inline_object_bytes=1024 * 1024,
         presign_ttl=900, service_version="test",
         audit_database=tmp_path / "audit.sqlite3",
+        # Pinned empty: `Settings` reads `.env` at import, so a checkout
+        # configured for PostgreSQL would otherwise point the test suite at
+        # the deployment's own database.
+        database_url="", database_schema="ragstore",
         milvus_uri="http://127.0.0.1:19530", milvus_token="", milvus_database="",
         milvus_collection="tmp_documents", minio_endpoint="127.0.0.1:9000",
         minio_access_key="minioadmin", minio_secret_key="minioadmin",
@@ -104,8 +108,8 @@ class FakeVectorStore:
     def client(self, **_: object):
         return object()
 
-    def list_collections(self, client) -> dict:
-        return {"names": ["tmp_documents"], "database": "default"}
+    def list_collections(self, client, database=None) -> dict:
+        return {"names": ["tmp_documents"], "database": database or "default"}
 
     def describe(self, client, name) -> dict:
         return {"name": name, "dimension": 3, "row_count": 2, "loaded": True,

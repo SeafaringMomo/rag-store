@@ -221,9 +221,20 @@ class VectorStore:
                     return 0
         return 0
 
-    def list_collections(self, client: MilvusClient) -> dict:
+    def list_collections(self, client: MilvusClient,
+                         database: str | None = None) -> dict:
+        """Collections in `database` (the one `client` was opened for).
+
+        `database` is reported back to the caller so a member who was
+        authorized for one database can verify which one answered. It must be
+        the database the client was built for, not the configured default:
+        the two differ whenever the request named its target with
+        `?database=`, and the old answer told every caller "apptest_database"
+        regardless of what it had just listed.
+        """
         return {"names": sorted(client.list_collections()),
-                "database": self.endpoints.milvus_database() or "default"}
+                "database": (database or self.endpoints.milvus_database()
+                             or "default")}
 
     # ------------------------------------------------------------ write
     def upsert_chunks(self, client: MilvusClient, *, collection: str, document_id: str,
@@ -388,6 +399,17 @@ class VectorStore:
                filter: str | None = None, radius: float | None = None) -> list[dict]:
         if not client.has_collection(collection):
             return []
+        # A vector of the wrong width is a caller mistake, not an upstream
+        # failure. Left to Milvus it raised inside the search and surfaced as a
+        # 502 carrying the segment's internal error text; comparing here names
+        # the collection's dimension in a 422 the caller can act on.
+        dimension = self.dimension(client, collection)
+        if dimension:
+            for vector in query_vectors:
+                if len(vector) != dimension:
+                    raise VectorStoreError(
+                        f"query_vector has dimension {len(vector)}; collection "
+                        f"{collection!r} was created with {dimension}")
         present = set(self.fields(client, collection))
         output_fields = [f for f in SEARCH_OUTPUT_FIELDS if f in present]
         # Milvus range search takes two bounds and asserts `range_filter >

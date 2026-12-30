@@ -29,6 +29,12 @@ dependencies = [
     "pydantic>=2.7,<3",
     "python-dotenv>=1,<2",
     "uvicorn[standard]>=0.30,<1",
+    # The gateway's own state (audit, users, grants, OAuth) is SQLite by default
+    # and PostgreSQL when RAG_STORE_DATABASE_URL is set. The driver is a hard
+    # dependency so a deployment that configures a URL does not have to rebuild
+    # the image to get it.
+    "psycopg[binary]>=3.2,<4",
+    "psycopg-pool>=3.2,<4",
 ]
 
 [project.optional-dependencies]
@@ -58,6 +64,10 @@ rag-store-seed-client = "rag_store.gateway.seed_client:main"
 # Create / renew the gateway's own CA when RAG_STORE_TLS=auto, and print the
 # root certificate clients must install.
 rag-store-pki = "rag_store.gateway.pki_cli:main"
+# One-time copy of the SQLite state into PostgreSQL. Kept out of the gateway
+# itself: it writes a schema the running service may be using, so it is an
+# operator action with an explicit URL and a --dry-run.
+rag-store-migrate = "rag_store.gateway.migrate_cli:main"
 
 # Standard src-less layout: `rag_store/` beside this file is the package, so the
 # repository can be run and tested from its root.

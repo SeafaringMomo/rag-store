@@ -173,6 +173,24 @@ def entity_id(value: str) -> str:
     return text
 
 
+def source_id(value: str) -> str:
+    """A `source_id` as used by `DELETE /v1/graph/source/{source_id}`.
+
+    LightRAG derives `source_id` from document names, so it may contain `/`
+    (and is URL-decoded out of the path): the same characters an entity id may
+    carry are allowed, with the same length bound. Control characters are still
+    refused — they are invisible in an audit line.
+    """
+    text = (value or "").strip()
+    if not text:
+        raise ValidationFailure("source_id must not be empty")
+    if len(text) > 255:
+        raise ValidationFailure("source_id exceeds 255 characters")
+    if _ENTITY_FORBIDDEN.search(text):
+        raise ValidationFailure("source_id must not contain control characters or backticks")
+    return text
+
+
 def non_empty_text(value: str, field: str, maximum: int) -> str:
     text = (value or "").strip()
     if not text:

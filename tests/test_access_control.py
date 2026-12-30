@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_mcp_rest import FakeGraphStore, FakeObjectStore, FakeVectorStore
+from tests.conftest import FakeGraphStore, FakeObjectStore, FakeVectorStore
 
 AUTH = {"Authorization": "Bearer test-token"}
 
@@ -197,7 +197,7 @@ def test_the_dev_token_is_the_owner_in_dev_mode(monkeypatch, tmp_path) -> None:
     from rag_store.gateway.access import AccessStore
     from rag_store.gateway.presentation import PolicyStore
     from rag_store.gateway.ratelimit import SQLiteRateLimiter
-    from tests.test_mcp_rest import (FakeGraphStore, FakeObjectStore, FakeVectorStore,
+    from tests.conftest import (FakeGraphStore, FakeObjectStore, FakeVectorStore,
                                      settings_for)
 
     store = AccessStore(tmp_path / "access.sqlite3")
@@ -249,9 +249,12 @@ def test_a_member_cannot_omit_the_database_to_land_on_the_default(access_app) ->
     granted = client.get("/v1/vector/collections", headers=AUTH)
 
     # Omission resolves to the configured default, and the gate checked *that*.
-    assert granted.status_code in (200, 403)
-    if granted.status_code == 403:
-        assert granted.json()["detail"]["name"] == settings_default
+    # A granted default is allowed through; an ungranted one is a 400 that names
+    # the default it resolved to, so the caller is told to pass the parameter
+    # rather than sent looking for a grant that is not the problem.
+    assert granted.status_code in (200, 400)
+    if granted.status_code == 400:
+        assert granted.json()["detail"]["default"] == settings_default
 
 
 def test_a_default_database_grant_uses_the_name_milvus_actually_opens(
@@ -722,7 +725,7 @@ def _client_app(monkeypatch, tmp_path, *, auth_mode: str = "oauth", scopes=None)
     import rag_store.sdk.auth as auth
     from rag_store.gateway.access import AccessStore
     from rag_store.gateway.presentation import PolicyStore
-    from tests.test_mcp_rest import settings_for
+    from tests.conftest import settings_for
 
     settings = settings_for(tmp_path, auth_mode=auth_mode)
     store = AccessStore(tmp_path / "access.sqlite3")
@@ -795,3 +798,136 @@ def test_deleting_a_client_removes_it_and_a_missing_one_is_404(monkeypatch,
     assert client.delete("/v1/oauth/clients/gone").status_code == 200
     assert client.get("/v1/oauth/clients").json()["count"] == 0
     assert client.delete("/v1/oauth/clients/gone").status_code == 404
+
+
+# --------------------------------------- permission-matrix round: two defects
+def test_me_returns_grants_for_a_member_that_has_them(access_app) -> None:
+    """`/v1/me` was a 422 for every member holding a grant.
+
+    The handler built `GrantOut` instances and handed them to `CallerIdentity`,
+    whose list field re-validates its items from their `dict` form — which a
+    nested model does not satisfy. An admin has no grants, so the bug was
+    invisible from the account most testing used.
+    """
+    client, _vector, _objects, _graph, store, as_user = access_app
+    # A subject of its own: the fixture's store is shared with the other tests
+    # in this file, several of which grant things to "member".
+    store.put_user("granted_member", role="member")
+    store.set_grant("granted_member", "milvus_database", "perm_alpha", write=True)
+    as_user("granted_member")
+
+    response = client.get("/v1/me", headers=AUTH)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["role"] == "member"
+    assert body["grants"] == [{"resource": "milvus_database",
+                               "name": "perm_alpha", "write": True}]
+
+
+def test_omitting_an_ungranted_database_is_400_not_403(access_app) -> None:
+    """A member who names nothing must be told to name something.
+
+    403 says "that resource is not yours", which sends the caller to look for a
+    grant. When the resource was never named, the answer is 400: the default is
+    simply not granted, and any name they do hold would have worked.
+    """
+    client, *_ = access_app
+    _client, _vector, _objects, _graph, store, as_user = access_app
+    as_user("member")
+
+    response = client.get("/v1/vector/collections", headers=AUTH)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_request"
+    assert "database=" in response.json()["message"]
+
+
+# ---------------------------------------------------- permission-matrix: presign
+def test_a_member_does_not_receive_a_presigned_url(access_app) -> None:
+    """`presign.url` is a credential, and it is a *top-level* field.
+
+    The hide rule was written as `presign.url`, but the response is
+    `{bucket, key, url, method, expires_in}` — nothing is nested under
+    `presign`, so the rule matched nothing and every member received a working
+    direct-download URL, bypassing the inline ceiling and every field policy.
+    """
+    client, _vector, objects, _graph, _store, as_user = access_app
+    as_user("member")
+    objects.objects["a.pdf"] = b"big"
+
+    # `scratch` is the fixture's bucket with a write grant; presign is a POST,
+    # so a read-only grant is refused before the response is built.
+    response = client.post("/v1/objects/a.pdf/presign?bucket=scratch",
+                           headers=AUTH, json={"method": "GET"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "url" not in body
+    assert body["method"] == "GET"
+
+
+def test_an_admin_still_receives_a_presigned_url(access_app) -> None:
+    client, _vector, objects, _graph, _store, as_user = access_app
+    as_user("admin")
+    objects.objects["a.pdf"] = b"big"
+
+    body = client.post("/v1/objects/a.pdf/presign?bucket=scratch",
+                       headers=AUTH, json={"method": "GET"}).json()
+
+    assert body["url"]
+
+
+# --------------------------------------------------- permission-matrix: disabled
+def test_a_disabled_account_cannot_keep_using_its_token(access_app) -> None:
+    """Disabling stopped the *next* login, not the token already issued.
+
+    `_role_of` demoted a disabled subject to member, and a member with a grant
+    kept reading — so the one action taken because a token leaked left the
+    leaked token working until it expired. A token outliving its account is the
+    normal case, so the check runs on every request.
+    """
+    client, _vector, objects, _graph, store, as_user = access_app
+    store.put_user("frozen", role="member", password="pw")
+    store.set_grant("frozen", "bucket", "documents", write=True)
+    as_user("frozen")
+
+    # Live before the disable.
+    assert client.get("/v1/objects?bucket=documents", headers=AUTH).status_code == 200
+
+    store.put_user("frozen", role="member", password="pw", enabled=False)
+
+    refused = client.get("/v1/objects?bucket=documents", headers=AUTH)
+    assert refused.status_code == 403
+    assert refused.json()["detail"]["enabled"] is False
+
+
+def test_me_still_answers_for_a_disabled_account(access_app) -> None:
+    """A disabled caller must be able to learn *why* every request now fails."""
+    client, _vector, _objects, _graph, store, as_user = access_app
+    store.put_user("frozen2", role="member", password="pw", enabled=False)
+    as_user("frozen2")
+
+    response = client.get("/v1/me", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json()["enabled"] is False
+
+
+def test_me_reports_a_deleted_account_as_disabled(access_app) -> None:
+    """A deleted subject has no row, and must not read as `enabled: true`.
+
+    `enabled` was `user is None or user.enabled`, so a token whose account had
+    been deleted got `enabled: true` from `/v1/me` while every other route
+    refused it with `detail.enabled: false` — the one route a client consults
+    to explain a 403 told it the opposite.
+    """
+    client, _vector, _objects, _graph, store, as_user = access_app
+    store.put_user("gone_user", role="member", password="pw")
+    store.delete_user("gone_user")
+    as_user("gone_user")
+
+    response = client.get("/v1/me", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json()["enabled"] is False

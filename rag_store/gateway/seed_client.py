@@ -92,7 +92,10 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
               "oauth mode; nothing was written.", file=sys.stderr)
         return 2
 
-    store = OAuthStore(oauth_database(settings))
+    # `settings.database(...)`, not the raw path: with RAG_STORE_DATABASE_URL
+    # set the gateway reads clients from PostgreSQL, so writing the SQLite file
+    # seeded a client the token endpoint would never see.
+    store = OAuthStore(settings.database(oauth_database(settings)))
     try:
         created = seed(store, client_id=args.client_id,
                        redirect_uris=args.redirect_uri,

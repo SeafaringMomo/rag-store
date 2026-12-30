@@ -13,21 +13,23 @@ audit trail; a field hidden by a presentation policy is a silent omission on a
 200. Collapsing the two into one "permission" concept makes both harder to
 reason about, and the second hard to ever widen.
 
-Storage is the same SQLite file the gateway already owns: the OAuth store and
-the audit trail live beside it in `/data`. Nothing here talks to another
-application's database.
+Storage is the gateway's own database: SQLite in the data directory by default,
+or the PostgreSQL schema named by `RAG_STORE_DATABASE_URL` when the deployment
+runs more than one replica. Nothing here talks to another application's
+database.
 """
 from __future__ import annotations
 
 import hashlib
 import logging
 import secrets
-import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+from rag_store.sdk.database import Database, as_database
 
 logger = logging.getLogger(__name__)
 
@@ -146,25 +148,23 @@ def verify_password(password: str, stored: str | None) -> bool:
 
 
 class AccessStore:
-    """Users, grants and quotas, on the same SQLite file as the audit trail."""
+    """Users, grants and quotas, on the gateway's database.
 
-    def __init__(self, database: Path) -> None:
-        self.database = Path(database)
+    `database` is a path (SQLite) or a `Database`; the path form is what every
+    existing caller and test passes.
+    """
+
+    def __init__(self, database: Path | Database) -> None:
+        self.database = as_database(database)
         self._ready = False
 
     @contextmanager
-    def connection(self) -> Iterator[sqlite3.Connection]:
-        self.database.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.database, timeout=5)
-        conn.row_factory = sqlite3.Row
-        try:
+    def connection(self) -> Iterator[Any]:
+        with self.database.connection() as conn:
             if not self._ready:
-                conn.executescript(_SCHEMA)
+                conn.executescript(self.database.ddl(_SCHEMA))
                 self._ready = True
             yield conn
-            conn.commit()
-        finally:
-            conn.close()
 
     # -------------------------------------------------------------- users
     def put_user(self, subject: str, *, role: str, display_name: str = "",

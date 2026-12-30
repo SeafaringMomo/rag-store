@@ -306,3 +306,52 @@ def test_a_device_code_can_only_be_taken_once(oauth_app) -> None:
 
     assert first is not None
     assert second is None
+
+
+# ------------------------------------------------------------------- revoke
+def _token_for(client, store) -> dict:
+    """Approve a device request and return the token document."""
+    body = _issue(client)
+    _poll(client, body["device_code"])
+    client.post("/device", data={"user_code": body["user_code"],
+                                 "password": "s3cret", "decision": "approve"})
+    _clear_poll_clock(store, body["device_code"])
+    return _poll(client, body["device_code"]).json()
+
+
+def test_a_public_client_can_revoke_without_a_client_secret(oauth_app) -> None:
+    """RFC 7009 makes `client_secret` optional, and every client here is public.
+
+    The SDK's `RevocationHandler` validates through a model that requires the
+    field, so a `token_endpoint_auth_method=none` client got a 400 for a
+    request the RFC describes and the docs advertise.
+    """
+    client, store = oauth_app
+    token = _token_for(client, store)
+    headers = {"authorization": f"Bearer {token['access_token']}"}
+    assert client.get("/v1/me", headers=headers).status_code == 200
+
+    revoked = client.post("/revoke", data={"token": token["access_token"],
+                                           "client_id": "ci"})
+
+    assert revoked.status_code == 200
+    assert client.get("/v1/me", headers=headers).status_code == 401
+
+
+def test_revoking_an_unknown_token_is_still_200(oauth_app) -> None:
+    """RFC 7009 §2.2: the answer must not reveal whether the token existed."""
+    client, _ = oauth_app
+
+    response = client.post("/revoke", data={"token": "not-a-real-token",
+                                            "client_id": "ci"})
+
+    assert response.status_code == 200
+
+
+def test_revoking_for_an_unknown_client_is_unauthorized(oauth_app) -> None:
+    client, _ = oauth_app
+
+    response = client.post("/revoke", data={"token": "x", "client_id": "ghost"})
+
+    assert response.status_code == 401
+    assert response.json()["error"] == "unauthorized_client"

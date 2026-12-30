@@ -394,6 +394,31 @@ def _is_admin(ctx: RestContext, caller: Caller) -> bool:
     return _role_of(ctx, caller) == ROLE_ADMIN
 
 
+def _require_enabled(ctx: RestContext, caller: Caller) -> None:
+    """Refuse an account that was disabled or deleted after its token was issued.
+
+    `_role_of` already demotes a disabled subject to member, but "member" is not
+    "forbidden": a member with a grant kept reading the resource until the
+    token expired, so disabling an account only stopped the *next* login. A
+    token outliving its account is the normal case (a leaked token is why the
+    account is disabled), so the check has to run on every request.
+
+    The dev token is the deployment owner and has no `users` row; `_is_admin`
+    is true for it, so it is never refused here.
+    """
+    if ctx.access is None or not caller.subject or _is_admin(ctx, caller):
+        return
+    user = ctx.access.get_user(caller.subject)
+    if user is not None and user.enabled:
+        return
+    metrics.AUTH_FAILURES.labels(reason="account_disabled").inc()
+    state = "disabled" if user is not None else "unknown"
+    raise RestError(
+        403, "insufficient_scope",
+        f"account {caller.subject!r} is {state}; its token can no longer be used",
+        detail={"subject": caller.subject, "enabled": False})
+
+
 def _milvus_default(settings: Settings) -> str:
     """The default database, spelled the way the backend opens it.
 
@@ -407,23 +432,42 @@ def _milvus_default(settings: Settings) -> str:
 
 
 def _authorize(ctx: RestContext, caller: Caller, resource: str, name: str,
-               *, write: bool) -> None:
+               *, write: bool, explicit: bool = True) -> None:
     """Refuse a resource the caller was not granted.
 
     Admins reach everything. A member must have an explicit grant for this
     exact name; a missing grant is a 403 and not a fallback to the default
     resource, because "I forgot the parameter" must not silently land in
     somebody else's data.
+
+    `explicit` says whether the caller named the resource or the request fell
+    back to the configured default. A member who named nothing gets 400 ("say
+    which"), not 403 ("that one is not yours"): the former is a caller mistake
+    the message can correct, the latter points at a grant that is not the
+    problem. The distinction has to be passed in, because by the time
+    `_requested_name` has run the name is always filled.
     """
+    if _is_admin(ctx, caller):
+        return
     if not name:
         raise RestError(400, "invalid_request",
                         f"{resource} is required for a member credential")
-    if _is_admin(ctx, caller):
-        return
     if ctx.access is None:  # defensive: `_role_of` already returned admin
         return
     if not ctx.access.can_access(caller.subject, resource, name, write=write):
         metrics.AUTH_FAILURES.labels(reason="resource_not_granted").inc()
+        # An omission that resolved to a resource the member does not hold is a
+        # missing parameter, not a denied one: a grant for the default would
+        # have let the call through, so the caller's next step is "name the
+        # resource", and saying "no access to <default>" sends them looking for
+        # a grant that is not the problem. A named resource keeps the 403.
+        if not explicit:
+            raise RestError(
+                400, "invalid_request",
+                f"{resource} is required for a member credential: the default "
+                f"({name!r}) is not granted to this account. Name one with "
+                f"?{'bucket' if resource == RESOURCE_BUCKET else 'database'}=",
+                detail={"resource": resource, "default": name})
         raise RestError(
             403, "insufficient_scope",
             f"this credential has no {'write' if write else 'read'} access to "
@@ -454,6 +498,39 @@ def _requested_name(request: Request, resource: str,
     if resource == RESOURCE_NEO4J_DB:
         return settings.neo4j_database
     return ""
+
+
+def _reject_unknown_query_params(request: Request, allowed: set[str],
+                                 route: str) -> None:
+    """Refuse a query parameter the route does not define.
+
+    The write side already rejects unknown body fields with a message that
+    names them, because a caller that sends `entity_name` and gets 200 assumes
+    it was stored. A read side that silently ignores `order=degree` commits the
+    same error one step earlier: the caller sees results and assumes the order
+    took effect. `?…&foo=bar` therefore answers 422 rather than pretending.
+
+    `allowed` is the route's own parameter list, so a route that grows a
+    parameter must add it here — a deliberate second place, like the API
+    document.
+    """
+    unknown = sorted(set(request.query_params.keys()) - allowed)
+    if unknown:
+        raise RestError(
+            422, "invalid_request",
+            f"unknown query parameter(s): {', '.join(unknown)}. {route} accepts "
+            f"{', '.join(sorted(allowed)) or 'no query parameters'}.",
+            detail={"unknown": unknown, "allowed": sorted(allowed)})
+
+
+def _requested_workspace(request: Request) -> str | None:
+    """The graph workspace this request names, or `None` for the configured one.
+
+    An empty value is the default too: `?workspace=` on a form-built URL must
+    not become a label named "".
+    """
+    raw = request.query_params.get("workspace", "")
+    return raw.strip() or None
 
 
 def _apply_presentation(ctx: RestContext, caller: Caller, response: Response,
@@ -614,7 +691,7 @@ def _audit(ctx: RestContext, request: Request, *, server: str, tool: str,
 
 def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
            handler: Callable[[Request, RestContext, Caller], Awaitable[Response]],
-           resource: str | None = None) -> Route:
+           resource: str | None = None, allow_disabled: bool = False) -> Route:
     """Wrap a handler with auth, error mapping, metrics and the audit trail.
 
     Doing it here rather than in each handler is what keeps the REST surface
@@ -624,11 +701,23 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
     the resource-level grant is checked here — *before* the handler, so no
     code path can reach a backend without passing the gate. Routes that span
     resources (the health listing) pass `None` and filter in the handler.
+
+    `allow_disabled` keeps `/v1/me` reachable for a disabled account: it is how
+    a client learns the account was disabled (`enabled: false`), and refusing
+    it would leave the answer to "why did every call start failing?" available
+    only from an administrator.
     """
 
     async def endpoint(request: Request) -> Response:
         import time
 
+        from rag_store.sdk import logging_setup
+
+        # Scope the caller's request id onto this request's log records, so a
+        # store's "Milvus vectors written" line can be joined to the access
+        # line for the same call. Empty when the caller sent none, and the
+        # field is then omitted rather than logged as an empty string.
+        logging_setup.bind_request_id(request.headers.get("x-request-id", ""))
         started = time.perf_counter()
         ctx: RestContext = request.app.state.rest
         caller = _caller(request)
@@ -636,10 +725,17 @@ def _route(path: str, methods: list[str], scope: str, server: str, tool: str,
         status, error = metrics.STATUS_OK, ""
         try:
             _require(caller, scope)
+            if not allow_disabled:
+                _require_enabled(ctx, caller)
             _check_rate(ctx, caller)
             if resource is not None:
+                # Whether the caller named the resource decides 400 vs 403 for a
+                # member; `_requested_name` fills in the default, so the answer
+                # has to be read from the request before that happens.
+                named = bool(request.query_params.get(
+                    "bucket" if resource == RESOURCE_BUCKET else "database"))
                 name = _requested_name(request, resource, ctx.settings)
-                _authorize(ctx, caller, resource, name,
+                _authorize(ctx, caller, resource, name, explicit=named,
                            write=request.method not in ("GET", "HEAD"))
             response = await handler(request, ctx, caller)
         except RestError as exc:
@@ -712,8 +808,9 @@ def routes(settings: Settings | None = None) -> list[Route]:
 
     def vector_routes() -> list[Route]:
         async def collections(request, c, caller) -> Response:
-            client = c.vector.client(database=_requested_name(request, RESOURCE_MILVUS_DB, c.settings), timeout=10)
-            payload = c.vector.list_collections(client)
+            database = _requested_name(request, RESOURCE_MILVUS_DB, c.settings)
+            client = c.vector.client(database=database, timeout=10)
+            payload = c.vector.list_collections(client, database)
             return _json(vector_contracts.CollectionList.model_validate(payload))
 
         async def create_collection(request, c, caller) -> Response:
@@ -839,7 +936,11 @@ def routes(settings: Settings | None = None) -> list[Route]:
         async def list_objects(request, c, caller) -> Response:
             prefix = request.query_params.get("prefix", "")
             bucket = request.query_params.get("bucket") or None
-            limit = int(request.query_params.get("limit", 1000))
+            # Same ceiling the MCP tool applies. The REST route accepted any
+            # integer, so `limit=1001` answered past the documented cap and a
+            # negative limit silently returned an empty truncated page.
+            limit = validation.bounded_limit(
+                int(request.query_params.get("limit", 1000)), maximum=1000)
             payload = c.objects.list_objects(prefix=prefix, bucket=bucket, limit=limit)
             return _json(object_contracts.ObjectList.model_validate(payload))
 
@@ -972,115 +1073,249 @@ def routes(settings: Settings | None = None) -> list[Route]:
         ]
 
     def graph_routes() -> list[Route]:
+        # Parameter lists, one per route shape. They serve two purposes: the
+        # handler reads exactly these, and `_reject_unknown_query_params`
+        # refuses anything else, so a typo (`order=degree` before it existed)
+        # cannot look like it worked.
+        COMMON = {"database", "workspace"}
+        # The path spellings take the id from the path and nothing else; the
+        # query spellings take it from `?entity_id=`. Accepting both on one
+        # route would leave "which one wins" undefined.
+        ENTITY_PATH = {"database", "workspace"}
+        ENTITY_QUERY = {"entity_id", "database", "workspace"}
+
         async def health_graph(request, c, caller) -> Response:
-            return _json(graph_contracts.GraphHealth.model_validate(c.graph.health()))
+            _reject_unknown_query_params(request, COMMON, "GET /v1/graph/health")
+            return _json(graph_contracts.GraphHealth.model_validate(
+                c.graph.health(
+                    database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                    workspace=_requested_workspace(request))))
+
+        def _entity_request(request, route: str,
+                            extra: set[str] | None = None) -> str:
+            """The entity id and the query-parameter whitelist for one request.
+
+            The path spelling and the query spelling accept different query
+            parameters (`?entity_id=` is only legal on the query spelling), so
+            the whitelist is chosen here, where the form is known, rather than
+            at the route table where it is not. `extra` are the route's own
+            parameters beyond the id and the resource selectors (`depth`,
+            `limit`).
+            """
+            extra = extra or set()
+            if "entity_id" in request.path_params:
+                _reject_unknown_query_params(request, ENTITY_PATH | extra, route)
+                return _entity_id_from_path(request)
+            _reject_unknown_query_params(request, ENTITY_QUERY | extra, route)
+            return _entity_id_from_query(request)
+
+        def _entity_id_from_path(request) -> str:
+            return validation.entity_id(request.path_params.get("entity_id", ""))
+
+        def _entity_id_from_query(request) -> str:
+            """The id as a query parameter.
+
+            Two spellings exist because an entity id may contain `/` (LightRAG
+            derives ids from document names): `/v1/graph/nodes/Docs/Features.Md`
+            reads as a longer route, and a percent-encoded slash is decoded
+            before routing, so the path form cannot carry those ids. The query
+            form can, and the path form stays for ids without a slash.
+            """
+            raw = request.query_params.get("entity_id", "")
+            if not raw:
+                raise RestError(400, "invalid_request",
+                                "entity_id is required as a query parameter")
+            return validation.entity_id(raw)
 
         async def node_get(request, c, caller) -> Response:
-            entity_id = validation.entity_id(request.path_params["entity_id"])
+            entity_id = _entity_request(request, "GET /v1/graph/node")
             node = c.graph.get_node(
-                entity_id, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                entity_id, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=_requested_workspace(request))
             if node is None:
                 raise RestError(404, "not_found",
                                 f"no node with entity_id {entity_id!r}")
             return _json(graph_contracts.GraphNode.model_validate(node))
 
         async def nodes_list(request, c, caller) -> Response:
+            _reject_unknown_query_params(
+                request, {"entity_type", "limit", "cursor", "order",
+                          "database", "workspace"},
+                "GET /v1/graph/nodes")
+            order = request.query_params.get("order", "entity_id")
+            if order not in {"entity_id", "degree"}:
+                raise RestError(422, "invalid_request",
+                                f"order must be 'entity_id' or 'degree', not {order!r}")
             payload = c.graph.list_nodes(
                 entity_type=request.query_params.get("entity_type", ""),
                 limit=validation.bounded_limit(
                     int(request.query_params.get("limit", 100))),
                 cursor=request.query_params.get("cursor", ""),
-                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=_requested_workspace(request),
+                order=order)
             return _json(graph_contracts.GraphNodeList.model_validate(payload))
 
         async def edges_list(request, c, caller) -> Response:
+            _reject_unknown_query_params(
+                request, {"limit", "cursor", "database", "workspace"},
+                "GET /v1/graph/edges")
             payload = c.graph.list_edges(
                 limit=validation.bounded_limit(
                     int(request.query_params.get("limit", 100))),
                 cursor=request.query_params.get("cursor", ""),
-                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=_requested_workspace(request))
             return _json(graph_contracts.GraphEdgeList.model_validate(payload))
 
         async def neighbors(request, c, caller) -> Response:
-            entity_id = validation.entity_id(request.path_params["entity_id"])
+            entity_id = _entity_request(request, "GET /v1/graph/node/neighbors",
+                                        {"limit"})
             payload = c.graph.neighbors(
                 entity_id, limit=validation.bounded_limit(
                     int(request.query_params.get("limit", 100))),
-                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=_requested_workspace(request))
             return _json(graph_contracts.NeighborList.model_validate(payload))
 
         async def subgraph(request, c, caller) -> Response:
-            entity_id = validation.entity_id(request.path_params["entity_id"])
+            entity_id = _entity_request(request, "GET /v1/graph/node/subgraph",
+                                        {"depth", "limit"})
             depth = validation.bounded_depth(int(request.query_params.get("depth", 1)))
             limit = validation.bounded_limit(
                 int(request.query_params.get("limit", 200)), maximum=1000)
             payload = c.graph.subgraph(entity_id, depth=depth, limit=limit,
-                                        database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                                        database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                                        workspace=_requested_workspace(request))
             return _json(graph_contracts.GraphSubgraph.model_validate(payload))
 
         async def search(request, c, caller) -> Response:
+            _reject_unknown_query_params(
+                request, {"q", "limit", "database", "workspace"},
+                "GET /v1/graph/search")
             query = validation.non_empty_text(
                 request.query_params.get("q", ""), "q", 512)
             limit = validation.bounded_limit(
                 int(request.query_params.get("limit", 20)), maximum=100)
-            payload = c.graph.search(query, limit=limit, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+            payload = c.graph.search(
+                query, limit=limit,
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=_requested_workspace(request))
             return _json(graph_contracts.GraphSearchResult.model_validate(payload))
 
         async def nodes_upsert(request, c, caller) -> Response:
+            _reject_unknown_query_params(request, COMMON, "POST /v1/graph/nodes")
             body: GraphNodesWrite = await _body(request, GraphNodesWrite)
             parsed = [graph_contracts.NodeUpsert.model_validate(n).model_dump()
                       for n in body.nodes]
-            written = c.graph.upsert_nodes(parsed, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+            workspace = _requested_workspace(request)
+            written = c.graph.upsert_nodes(
+                parsed, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=workspace)
             return _json(graph_contracts.GraphWriteResult(
-                workspace=c.settings.graph_workspace, nodes_written=written))
+                workspace=c.graph.label_for(workspace), nodes_written=written))
 
         async def edges_upsert(request, c, caller) -> Response:
+            _reject_unknown_query_params(request, COMMON, "POST /v1/graph/edges")
             body: GraphEdgesWrite = await _body(request, GraphEdgesWrite)
             parsed = [graph_contracts.EdgeUpsert.model_validate(e).model_dump()
                       for e in body.edges]
-            written = c.graph.upsert_edges(parsed, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+            workspace = _requested_workspace(request)
+            written = c.graph.upsert_edges(
+                parsed, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=workspace)
             return _json(graph_contracts.GraphWriteResult(
-                workspace=c.settings.graph_workspace, edges_written=written))
+                workspace=c.graph.label_for(workspace), edges_written=written))
 
         async def edge_delete(request, c, caller) -> Response:
             # Undirected now, so the pair names one relationship from either
             # end. Query parameters rather than a path: an entity_id may contain
             # '/', which a path segment cannot carry unambiguously.
+            _reject_unknown_query_params(
+                request, {"source", "target", "database", "workspace"},
+                "DELETE /v1/graph/edges")
             source = validation.entity_id(request.query_params.get("source", ""))
             target = validation.entity_id(request.query_params.get("target", ""))
+            workspace = _requested_workspace(request)
             removed = c.graph.delete_edge(
                 source, target,
-                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=workspace)
             return _json(graph_contracts.GraphDeleteResult(
-                workspace=c.settings.graph_workspace, removed=removed))
+                workspace=c.graph.label_for(workspace), removed=removed))
 
         async def node_delete(request, c, caller) -> Response:
-            entity_id = validation.entity_id(request.path_params["entity_id"])
-            removed = c.graph.delete_node(entity_id, database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings))
+            entity_id = _entity_request(request, "DELETE /v1/graph/node")
+            workspace = _requested_workspace(request)
+            removed = c.graph.delete_node(
+                entity_id,
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=workspace)
             return _json(graph_contracts.GraphDeleteResult(
-                workspace=c.settings.graph_workspace, removed=removed))
+                workspace=c.graph.label_for(workspace), removed=removed))
+
+        async def source_delete(request, c, caller) -> Response:
+            """Remove everything one document contributed to the graph.
+
+            The source id comes from the path, where `/` arrives decoded: a
+            LightRAG source id is derived from a document name and may contain
+            slashes, so `%2F` works in the segment the way it does not for the
+            entity routes (those have a query spelling for it; here the path
+            segment is the only spelling).
+            """
+            _reject_unknown_query_params(
+                request, {"database", "workspace"},
+                "DELETE /v1/graph/source/{source_id}")
+            source_id = validation.source_id(
+                request.path_params.get("source_id", ""))
+            workspace = _requested_workspace(request)
+            payload = c.graph.delete_by_source(
+                source_id,
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=workspace)
+            return _json(graph_contracts.GraphSourceDeleteResult.model_validate(
+                payload))
 
         return [
             _route("/graph/health", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "health", health_graph),
+            # The query-parameter spellings come first. `/graph/node` is a
+            # distinct literal path, so order does not matter for routing, but
+            # keeping the pair together makes the reason obvious: an entity id
+            # containing `/` cannot be a path segment.
+            _route("/graph/node", ["GET"], SCOPE_READ, SERVER_GRAPH,
+                   "graph_node_get", node_get, resource=RESOURCE_NEO4J_DB),
+            _route("/graph/node", ["DELETE"], SCOPE_WRITE, SERVER_GRAPH,
+                   "graph_node_delete", node_delete, resource=RESOURCE_NEO4J_DB),
+            _route("/graph/node/neighbors", ["GET"], SCOPE_READ,
+                   SERVER_GRAPH, "graph_neighbors", neighbors, resource=RESOURCE_NEO4J_DB),
+            _route("/graph/node/subgraph", ["GET"], SCOPE_READ,
+                   SERVER_GRAPH, "graph_subgraph", subgraph, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "graph_nodes_list", nodes_list, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes", ["POST"], SCOPE_WRITE, SERVER_GRAPH,
                    "graph_nodes_upsert", nodes_upsert, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}", ["GET"], SCOPE_READ, SERVER_GRAPH,
-                   "graph_node_get", node_get, resource=RESOURCE_NEO4J_DB),
+                   "graph_node_get_path", node_get, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}", ["DELETE"], SCOPE_WRITE, SERVER_GRAPH,
-                   "graph_node_delete", node_delete, resource=RESOURCE_NEO4J_DB),
+                   "graph_node_delete_path", node_delete, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}/neighbors", ["GET"], SCOPE_READ,
-                   SERVER_GRAPH, "graph_neighbors", neighbors, resource=RESOURCE_NEO4J_DB),
+                   SERVER_GRAPH, "graph_neighbors_path", neighbors, resource=RESOURCE_NEO4J_DB),
             _route("/graph/nodes/{entity_id}/subgraph", ["GET"], SCOPE_READ,
-                   SERVER_GRAPH, "graph_subgraph", subgraph, resource=RESOURCE_NEO4J_DB),
+                   SERVER_GRAPH, "graph_subgraph_path", subgraph, resource=RESOURCE_NEO4J_DB),
             _route("/graph/edges", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "graph_edges_list", edges_list, resource=RESOURCE_NEO4J_DB),
             _route("/graph/edges", ["POST"], SCOPE_WRITE, SERVER_GRAPH,
                    "graph_edges_upsert", edges_upsert, resource=RESOURCE_NEO4J_DB),
             _route("/graph/edges", ["DELETE"], SCOPE_WRITE, SERVER_GRAPH,
                    "graph_edge_delete", edge_delete, resource=RESOURCE_NEO4J_DB),
+            # Deleting by source is the ingestion-side counterpart of
+            # `graph_nodes_upsert`: one document's entities and their edges go
+            # together, in one call. Separate from `graph_node_delete`, which
+            # needs the caller to know every entity id already.
+            _route("/graph/source/{source_id}", ["DELETE"], SCOPE_WRITE,
+                   SERVER_GRAPH, "graph_source_delete", source_delete,
+                   resource=RESOURCE_NEO4J_DB),
             _route("/graph/search", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "graph_search", search, resource=RESOURCE_NEO4J_DB),
         ]
@@ -1101,16 +1336,31 @@ def routes(settings: Settings | None = None) -> list[Route]:
             role = _role_of(c, caller)
             user = (c.access.get_user(caller.subject)
                     if c.access is not None and caller.subject else None)
-            grants = ([GrantOut(resource=g.resource, name=g.name, write=g.write)
+            # Plain dicts, not `GrantOut` instances: `CallerIdentity` validates
+            # its list items, and a model instance passed where the field is
+            # declared as a model is re-validated from its `dict` form, which a
+            # nested model does not satisfy. Every member with a grant got a 422
+            # here; an admin has no grants, which is why it looked fine.
+            grants = ([{"resource": g.resource, "name": g.name, "write": g.write}
                        for g in c.access.grants(caller.subject)]
                       if c.access is not None and caller.subject else [])
             return _json(CallerIdentity(
                 subject=caller.subject, client_id=caller.client_id,
                 scopes=sorted(caller.scopes), role=role,
-                enabled=user is None or user.enabled, grants=grants))
+                # A deleted account has no row (`user is None`) and every other
+                # route already refuses it; reporting `enabled: true` here would
+                # have told the client the opposite of what is happening. The
+                # deployment owner (the dev token, with no `users` row) stays
+                # enabled, which `_is_admin` decides.
+                enabled=_is_admin(c, caller) or (user is not None and user.enabled),
+                grants=grants))
 
         return [
-            _route("/me", ["GET"], SCOPE_READ, "gateway", "identity_get", me),
+            # `allow_disabled`: this is the route a client uses to find out its
+            # account was disabled, so it must answer for one. Every other
+            # route refuses a disabled subject.
+            _route("/me", ["GET"], SCOPE_READ, "gateway", "identity_get", me,
+                   allow_disabled=True),
             # `rag:admin`, not `rag:read`: the trail carries every caller's
             # identity, which is more than a reader has any business seeing.
             _route("/audit", ["GET"], SCOPE_ADMIN, "gateway", "audit_list",
@@ -1233,7 +1483,9 @@ def routes(settings: Settings | None = None) -> list[Route]:
             from rag_store.gateway.store import OAuthStore
 
             from rag_store.gateway.main import oauth_database
-            return OAuthStore(oauth_database(c.settings))
+            # Same backend the gateway's OAuth provider uses; the raw path is
+            # SQLite only, so a PostgreSQL deployment listed nothing here.
+            return OAuthStore(c.settings.database(oauth_database(c.settings)))
 
         def _client_out(client) -> ClientOut:
             return ClientOut(client_id=client.client_id,
@@ -1470,26 +1722,63 @@ def openapi(settings: Settings | None = None) -> dict:
                      "security": [{"bearer": []}], "requestBody": body(GraphNodesWrite),
                      "responses": {"200": ok(graph_contracts.GraphWriteResult),
                                    **errors}}},
-        "/v1/graph/nodes/{entity_id}": {
+        # The query-parameter spelling is the one an entity id containing `/`
+        # needs; the path spelling is kept for ids without one. Both are
+        # documented because a generated client should see both.
+        "/v1/graph/node": {
             "get": {"operationId": "graph_node_get", "summary": "One entity",
+                    "security": [{"bearer": []}],
+                    "parameters": [_query_param("entity_id", required=True)],
+                    "responses": {"200": ok(graph_contracts.GraphNode),
+                                  "404": err, **errors}},
+            "delete": {"operationId": "graph_node_delete",
+                       "summary": "Delete an entity and its edges",
+                       "security": [{"bearer": []}],
+                       "parameters": [_query_param("entity_id", required=True)],
+                       "responses": {"200": ok(graph_contracts.GraphDeleteResult),
+                                     **errors}}},
+        "/v1/graph/node/neighbors": {
+            "get": {"operationId": "graph_neighbors",
+                    "summary": "Relationships touching an entity, with direction",
+                    "security": [{"bearer": []}],
+                    "parameters": [_query_param("entity_id", required=True),
+                                   {"name": "limit", "in": "query",
+                                    "schema": {"type": "integer", "default": 100}}],
+                    "responses": {"200": ok(graph_contracts.NeighborList), **errors}}},
+        "/v1/graph/node/subgraph": {
+            "get": {"operationId": "graph_subgraph",
+                    "summary": "An entity and everything within N hops",
+                    "security": [{"bearer": []}],
+                    "parameters": [_query_param("entity_id", required=True),
+                                   _query_param("depth", schema={"type": "integer",
+                                                                 "default": 1,
+                                                                 "maximum": 3}),
+                                   {"name": "limit", "in": "query",
+                                    "schema": {"type": "integer", "default": 200,
+                                               "maximum": 1000}}],
+                    "responses": {"200": ok(graph_contracts.GraphSubgraph), **errors}}},
+        "/v1/graph/nodes/{entity_id}": {
+            "get": {"operationId": "graph_node_get_path", "summary": "One entity",
+                    "description": "Path spelling; use /v1/graph/node for an id "
+                                   "containing '/'.",
                     "security": [{"bearer": []}],
                     "parameters": [_path_param("entity_id")],
                     "responses": {"200": ok(graph_contracts.GraphNode),
                                   "404": err, **errors}},
-            "delete": {"operationId": "graph_node_delete",
+            "delete": {"operationId": "graph_node_delete_path",
                        "summary": "Delete an entity and its edges",
                        "security": [{"bearer": []}],
                        "parameters": [_path_param("entity_id")],
                        "responses": {"200": ok(graph_contracts.GraphDeleteResult),
                                      **errors}}},
         "/v1/graph/nodes/{entity_id}/neighbors": {
-            "get": {"operationId": "graph_neighbors",
+            "get": {"operationId": "graph_neighbors_path",
                     "summary": "Relationships touching an entity, with direction",
                     "security": [{"bearer": []}],
                     "parameters": [_path_param("entity_id")],
                     "responses": {"200": ok(graph_contracts.NeighborList), **errors}}},
         "/v1/graph/nodes/{entity_id}/subgraph": {
-            "get": {"operationId": "graph_subgraph",
+            "get": {"operationId": "graph_subgraph_path",
                     "summary": "An entity and everything within N hops",
                     "security": [{"bearer": []}],
                     "parameters": [_path_param("entity_id")],
@@ -1612,6 +1901,12 @@ def _path_param(name: str) -> dict:
     return {"name": name, "in": "path", "required": True, "schema": {"type": "string"}}
 
 
+def _query_param(name: str, *, required: bool = False,
+                 schema: dict | None = None) -> dict:
+    return {"name": name, "in": "query", "required": required,
+            "schema": schema or {"type": "string"}}
+
+
 def _bucket_param() -> dict:
     """`?bucket=` is accepted on every object route, including the writes.
 
@@ -1634,10 +1929,11 @@ def rest_context(settings: Settings | None = None) -> RestContext:
     from rag_store.gateway.ratelimit import build_rate_limiter
 
     access_database = settings.audit_database.with_name("access.sqlite3")
-    access = AccessStore(access_database)
-    return RestContext(settings=settings, audit=AuditLog(settings.audit_database),
+    access = AccessStore(settings.database(access_database))
+    return RestContext(settings=settings,
+                       audit=AuditLog(settings.database(settings.audit_database)),
                        vector=VectorStore(settings), objects=ObjectStore(settings),
                        graph=GraphStore(settings), access=access,
                        policies=PolicyStore(access),
-                       limiter=build_rate_limiter(access_database,
+                       limiter=build_rate_limiter(settings.database(access_database),
                                                   enabled=settings.rate_limit_enabled))

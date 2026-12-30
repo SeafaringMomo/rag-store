@@ -30,7 +30,7 @@ rag_store/                 该仓库根目录
   docs/TUI功能说明.md       运维终端的操作手册
   docs/rag-workbench接入方法.md  rag-workbench 接入 Milvus / MinIO / Neo4j
   docs/MinIO直连方案.md     大对象上传：预签名、直连与独立项目边界
-  docs/RAG-WORKBENCH-API-FEEDBACK.md  workbench 联调反馈与处理结论
+  docs/RAG-WORKBENCH-API-FEEDBACK.md  workbench 联调反馈：当前状态、记录格式与越权裁决
   docs/store_token.py      无浏览器取 token 的脚本（标准库，不进镜像）
   tests/                   进程内契约测试（不需要 Milvus / MinIO / Neo4j）
   Dockerfile               两阶段构建，非 root，/data 卷
@@ -56,6 +56,10 @@ MCP 默认关闭（`RAG_STORE_MCP_ENABLED=false`），原因是其 Streamable HT
 网关是鉴权与审计的唯一入口。客户端只持有网关的 base URL 与 token，不需要
 后端凭据。
 
+网关自身的状态另有一个数据库：审计记录、用户与授权、配额、OAuth 客户端与
+token。默认是数据目录下的 SQLite 文件；配置 `RAG_STORE_DATABASE_URL` 后改用
+PostgreSQL 的一个 schema，使多个网关副本共享同一份状态。
+
 ## 3. 功能
 
 ### 3.1 三类存储
@@ -79,18 +83,29 @@ MCP 默认关闭（`RAG_STORE_MCP_ENABLED=false`），原因是其 Streamable HT
   token 的身份即用户账号。无浏览器客户端（CI、常驻服务）使用设备码授权
   （RFC 8628），无需驱动同意页表单。
 
-权限分三层：账号角色（`admin` / `member`）、资源级授权（按库/桶精确匹配）、
-配额限流。另有响应层控制：字段隐藏与敏感词脱敏。细节见
-[`docs/权限说明.md`](docs/权限说明.md)。
+权限分三层：账号角色（`admin` / `member`）、资源级授权（按库/桶精确匹配，
+支持逐资源授予只读或读写）、配额限流。另有响应层控制：字段隐藏与敏感词脱敏。
+细节与验证结果见 [`docs/权限说明.md`](docs/权限说明.md)。
+
+`role` 与 token scope 是独立的两层：scope 决定能进入哪些路由，role 决定能访问
+哪些库与桶。停用一个账号会立即使其**已签发**的 token 失效（除 `/v1/me` 仍可
+调用，用于让客户端看到 `enabled: false`），不必等到 token 过期。
 
 ### 3.3 大文件
 
 不超过 `RAG_STORE_MAX_INLINE_KB` 的对象经网关内联传输；更大的对象切换为
 预签名 URL，字节直接在客户端与 MinIO 之间流动，不经过网关。
 
+预签名 URL 等同于可直接读取字节的凭据，因此对 `member` 默认不返回 `url`
+字段（`admin` 不受限）。需要让某个 member 使用直连时，用 `field_policies`
+表显式放开，而不是给该账号管理员角色。见
+[`docs/权限说明.md`](docs/权限说明.md) 第 5.1 节与
+[`docs/MinIO直连方案.md`](docs/MinIO直连方案.md)。
+
 ### 3.4 审计与可观测
 
-每一次 `/v1` 请求与 MCP `tools/call` 写入 SQLite：路由/工具名、调用者、
+每一次 `/v1` 请求与 MCP `tools/call` 写入网关数据库（默认 SQLite，配置
+`RAG_STORE_DATABASE_URL` 后为 PostgreSQL）：路由/工具名、调用者、
 作用域、目标、结果、耗时与字节数；不记录对象内容或 chunk 文本。另有
 Prometheus 指标（`/metrics`）与存活探针（`/healthz`）。
 
@@ -130,6 +145,10 @@ docker run --rm -p 10.63.59.6:8765:8765 -v rag-store-data:/data \
 
 默认监听 `127.0.0.1:8765`。对外提供服务前需完成 TLS 与绑定地址配置，见
 [`docs/配置说明.md`](docs/配置说明.md) 第 4、5 节。
+
+网关自身的状态（审计、账号、授权、OAuth token）默认位于 `/data` 卷；
+数据库后端的选型、切换与从 SQLite 迁移到 PostgreSQL 的方法见
+[`docs/配置说明.md`](docs/配置说明.md) 第 3 节。
 
 ## 6. 使用
 
@@ -179,15 +198,23 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
 | `rag-store-tui` | 运维终端（需 `.[tui]` 额外依赖） |
 | `rag-store-seed-client` | 本地登记 OAuth 客户端 |
 | `rag-store-pki` | 管理自带 TLS 的私有 CA：`init`/`status`/`ca-out`/`renew` |
+| `rag-store-migrate` | 将审计、账号、授权与 OAuth 数据从 SQLite 迁入 PostgreSQL |
 
 `oauth` 模式下首次部署时，登记客户端需要 `rag:admin`，而获取 token 又需要
-先有客户端。`rag-store-seed-client` 直接写 SQLite 打破此循环：
+先有客户端。`rag-store-seed-client` 直接写网关数据库打破此循环：
 
 ```bash
 .venv/bin/rag-store-seed-client --client-id workbench \
   --redirect-uri https://10.63.59.6:8765/callback \
   --scope rag:read --scope rag:write
 ```
+
+它写入的是网关**当前配置的后端**：配置了 `RAG_STORE_DATABASE_URL` 时写
+PostgreSQL schema，否则写 `data/oauth.sqlite3`。两者由同一处 `Settings` 决定，
+所以登记的客户端总能被 `/token` 读到。
+
+`--scope` 是**全量覆盖**而不是追加（登记一个已有客户端时）。要为一个客户端
+增加 scope，把完整的 scope 列表重新给出。
 
 仓库还提供 [`docs/store_token.py`](docs/store_token.py)：只依赖标准库，把网关的
 `rag-store-ca.crt` 放在同目录后运行，即可在无浏览器的情况下取得 token；加
@@ -197,8 +224,18 @@ curl -s --cacert ca.crt -H "Authorization: Bearer $TOKEN" \
 ## 8. 测试
 
 ```bash
-.venv/bin/python -m pytest tests -q      # 进程内契约测试
+.venv/bin/python -m pytest tests -q                        # 全量（约 30 秒）
+.venv/bin/python -m pytest tests/test_rest_vector.py -q    # 只跑改动涉及的
 ```
 
+测试按模块分文件（`tests/test_rest_*.py` 覆盖 `/v1` 各领域，其余与被测模块同名），
+改动后先跑对应文件；跨模块改动或提交前再跑全量。规则见
+[`AGENTS.md`](AGENTS.md) 的 Testing 一节。
+
 测试在驱动边界打桩，不需要运行中的 Milvus / MinIO / Neo4j。TUI 测试使用
-`httpx.MockTransport` 模拟网关，同样不需要真实服务。
+`httpx.MockTransport` 模拟网关，同样不需要真实服务。PostgreSQL 相关用例在未设置
+`RAG_STORE_TEST_PG_URL` 时跳过。
+
+仓库外还有一个针对运行中网关的黑盒验收目录 `store-api-test/`（权限、入库、
+检索三个文件，只持 base URL 与 CA，不 import 本包）；它不属于本仓库，说明见该
+目录下的 `README.md`。
