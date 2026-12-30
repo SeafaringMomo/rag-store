@@ -275,6 +275,20 @@ class FakeGraphStore:
                       if {e["source"], e["target"]} != pair]
         return before - len(self.edges)
 
+    def delete_by_source(self, source_id, *, database=None, workspace=None):
+        # Nodes are dropped for the matching source_id only, and their edges go
+        # with them — the real store does both in one statement.
+        doomed = {n["entity_id"] for n in self.nodes.values()
+                  if n.get("source_id") == source_id}
+        edges_before = len(self.edges)
+        self.edges = [e for e in self.edges
+                      if e["source"] not in doomed and e["target"] not in doomed]
+        for entity_id in doomed:
+            del self.nodes[entity_id]
+        return {"workspace": self.label_for(workspace), "source_id": source_id,
+                "nodes_deleted": len(doomed),
+                "edges_deleted": edges_before - len(self.edges)}
+
 
 @pytest.fixture()
 def rest_app(monkeypatch, tmp_path):

@@ -686,6 +686,7 @@ DELETE /v1/objects?prefix=conversions/d1/&limit=1000
 | `GET` | `/v1/graph/edges?cursor=&limit=` | `rag:read` | 关系分页 |
 | `POST` | `/v1/graph/edges` | `rag:write` | 批量 merge 关系（无向） |
 | `DELETE` | `/v1/graph/edges?source=&target=` | `rag:write` | 删除一条关系，任意一端命名均可 |
+| `DELETE` | `/v1/graph/source/{source_id}?workspace=` | `rag:write` | 删除某文档贡献的全部实体及其边 |
 | `GET` | `/v1/graph/search?q=&limit=` | `rag:read` | `entity_id` / `description` 子串匹配 |
 
 **`entity_id` 含 `/` 时用查询参数写法。** LightRAG 的 `entity_id` 来自文档名，
@@ -736,6 +737,28 @@ DELETE /v1/graph/edges?source=杭州&target=阿里巴巴
 ```json
 { "workspace": "base", "removed": 1 }
 ```
+
+删除某文档贡献的全部实体（按来源删除）：
+
+```
+DELETE /v1/graph/source/d1?workspace=base
+```
+
+```json
+{ "workspace": "base", "source_id": "d1",
+  "nodes_deleted": 12, "edges_deleted": 8 }
+```
+
+- 删除**所有** `source_id` 属性等于该值的节点，以及与它们相连的全部边（包括
+  连向其它来源的边）。节点与边在一条 Cypher 语句内删除，不存在「节点已删、
+  边还挂着」的中间状态。
+- 匹配限定在本次 `?workspace=` 指定的标签内；不会经共享边删到其它 workspace。
+- **空结果是 `200`，计数为零**，不是 `404`：该文档可能从未产出实体，也可能已经
+  删过。删除因此可以安全重试。
+- 这是删除文档时的推荐做法：`DELETE /v1/graph/node?entity_id=` 需要调用方先知道
+  每个实体 id，而节点列表是分页的，扫描全图再逐个删可能中途截断却报告成功。
+- `source_id` 允许 `/`（LightRAG 由文档名派生），路径段里的 `%2F` 会被解码后使用。
+  长度上限 255，不允许控制字符与反引号。
 
 读取单个实体：
 
@@ -1035,6 +1058,7 @@ POST /mcp/graph         # 11 个工具
 | `graph_edges_upsert` | write | `edges` | — |
 | `graph_node_delete` | write | `entity_id` | — |
 | `graph_edge_delete` | write | `source`, `target` | — |
+| `graph_source_delete` | write | `source_id` | — |
 
 参数 JSON Schema 由 `tools/list` 返回；模型与 `/v1/openapi.json` 是同一批
 pydantic 定义。
@@ -1074,6 +1098,7 @@ pydantic 定义。
 | `POST /v1/graph/edges` | `graph_edges_upsert` |
 | `GET /v1/graph/search` | `graph_search` |
 | `DELETE /v1/graph/edges` | `graph_edge_delete` |
+| `DELETE /v1/graph/source/{source_id}` | `graph_source_delete` |
 
 REST 是完整的，MCP 是它的适配层。`tests/test_rest_auth.py::
 test_api_document_lists_every_route` 保证新增路由必须同步写进本文档。

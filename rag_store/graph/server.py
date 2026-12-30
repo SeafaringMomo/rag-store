@@ -39,6 +39,7 @@ TOOL_SCOPES = {
     "graph_edges_upsert": SCOPE_WRITE,
     "graph_node_delete": SCOPE_WRITE,
     "graph_edge_delete": SCOPE_WRITE,
+    "graph_source_delete": SCOPE_WRITE,
 }
 
 
@@ -223,6 +224,23 @@ def build_server(settings: Settings | None = None,
                                         workspace=workspace)
             return contracts.GraphDeleteResult(workspace=store.label_for(workspace),
                                                removed=removed)
+        except Exception as exc:
+            raise _fail(exc) from exc
+
+    @server.tool()
+    def graph_source_delete(source_id: str,
+                            workspace: str | None = None
+                            ) -> contracts.GraphSourceDeleteResult:
+        """Delete every entity one document contributed, and their edges.
+
+        The counterpart of `graph_nodes_upsert`: a document's entities carry
+        its id in `source_id`, and removing the document has to remove exactly
+        those. An unknown source deletes nothing and is not an error.
+        """
+        try:
+            payload = store.delete_by_source(
+                validation.source_id(source_id), workspace=workspace)
+            return contracts.GraphSourceDeleteResult.model_validate(payload)
         except Exception as exc:
             raise _fail(exc) from exc
 

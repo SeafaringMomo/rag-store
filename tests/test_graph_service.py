@@ -223,6 +223,53 @@ def test_delete_node_detaches_so_no_dangling_edges_remain(graph) -> None:
     assert "DETACH DELETE" in query
 
 
+# ------------------------------------------------- delete by source
+def test_delete_by_source_matches_the_property_and_scopes_the_label(graph) -> None:
+    """One statement removes the nodes and their incident edges.
+
+    The property is bound, never interpolated, and both the node and the far
+    end of the edge stay inside the workspace label — a source id from another
+    workspace must not be reachable through a shared edge.
+    """
+    store, driver = graph
+    store.delete_by_source("doc1")
+    query, params = driver.log[-1]
+    assert "n.source_id = $source_id" in query, query
+    assert params["source_id"] == "doc1"
+    assert query.count(":`base`") == 2, query      # nodes and edge far end
+    assert "DETACH DELETE" in query
+    # `count(r)` after the delete would count survivors; the sizes come from
+    # the collected lists.
+    assert "size(doomed)" in query and "size(rels)" in query, query
+
+
+def test_delete_by_source_reports_the_counts(graph) -> None:
+    store, driver = graph
+
+    class _Rec(dict):
+        pass
+
+    driver.session_obj._single = _Rec(nodes=3, edges=2)
+    payload = store.delete_by_source("doc1")
+    assert payload == {"workspace": "base", "source_id": "doc1",
+                       "nodes_deleted": 3, "edges_deleted": 2}
+
+
+def test_delete_by_source_refuses_an_empty_id(graph) -> None:
+    store, driver = graph
+    with pytest.raises(GraphStoreError):
+        store.delete_by_source("   ")
+    assert driver.log == []
+
+
+def test_delete_by_source_uses_the_requested_workspace_label(graph) -> None:
+    store, driver = graph
+    store.delete_by_source("doc1", workspace="lightrag")
+    query, _ = driver.log[-1]
+    assert ":`lightrag`" in query
+    assert ":`base`" not in query
+
+
 # -------------------------------------------------------------- health
 def test_health_reports_error_without_a_uri(tmp_path) -> None:
     store = GraphStore(settings_for(tmp_path, neo4j_uri=""), driver=FakeDriver())

@@ -245,3 +245,95 @@ def test_the_workspace_parameter_reaches_the_store(rest_app) -> None:
 
     assert response.status_code == 200
     assert response.json()["workspace"] == "lightrag"
+
+
+# ------------------------------------------------- delete by source
+def _seed_two_sources(client) -> None:
+    """Two documents' worth of entities, sharing one edge."""
+    client.post("/v1/graph/nodes", headers=AUTH, json={"nodes": [
+        {"entity_id": "A", "source_id": "doc1"},
+        {"entity_id": "B", "source_id": "doc1"},
+        {"entity_id": "C", "source_id": "doc2"}]})
+    client.post("/v1/graph/edges", headers=AUTH, json={"edges": [
+        {"source": "A", "target": "B", "source_id": "doc1"},
+        {"source": "B", "target": "C", "source_id": "doc1"}]})
+
+
+def test_delete_by_source_removes_its_nodes_and_their_edges(rest_app) -> None:
+    """Deleting a document must not leave its entities behind.
+
+    This is the gap workbench reported (B1): with only `delete_node`, a client
+    does not know which ids a document produced, and paging the graph to find
+    out can stop early while reporting success.
+    """
+    client, _, _, graph = rest_app
+    _seed_two_sources(client)
+
+    response = client.delete("/v1/graph/source/doc1", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json() == {"workspace": "base", "source_id": "doc1",
+                               "nodes_deleted": 2, "edges_deleted": 2}
+    assert set(graph.nodes) == {"C"}
+    assert graph.edges == []
+
+
+def test_delete_by_source_leaves_other_sources_alone(rest_app) -> None:
+    client, _, _, graph = rest_app
+    _seed_two_sources(client)
+
+    client.delete("/v1/graph/source/doc1", headers=AUTH)
+
+    assert "C" in graph.nodes
+    assert graph.nodes["C"]["source_id"] == "doc2"
+
+
+def test_delete_by_source_is_a_no_op_for_an_unknown_source(rest_app) -> None:
+    """Nothing to delete is a 200 with zeros, not a 404.
+
+    The document may never have produced entities, or may have been deleted
+    already; both make the caller's retry safe.
+    """
+    client, _, _, graph = rest_app
+    _seed_two_sources(client)
+
+    response = client.delete("/v1/graph/source/doc-never-indexed", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json()["nodes_deleted"] == 0
+    assert response.json()["edges_deleted"] == 0
+    assert len(graph.nodes) == 3
+
+
+def test_delete_by_source_needs_write_scope(rest_app, monkeypatch) -> None:
+    client, _, _, graph = rest_app
+    _seed_two_sources(client)
+
+    import rag_store.rest as rest
+
+    monkeypatch.setattr(rest, "_caller", lambda request: rest.Caller(
+        client_id="reader", subject="reader", scopes=frozenset({"rag:read"})))
+    response = client.delete("/v1/graph/source/doc1", headers=AUTH)
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "insufficient_scope"
+    assert len(graph.nodes) == 3
+
+
+def test_delete_by_source_refuses_an_unknown_query_parameter(rest_app) -> None:
+    client, *_ = rest_app
+
+    response = client.delete("/v1/graph/source/doc1?source_id=doc1", headers=AUTH)
+
+    assert response.status_code == 422
+    assert "source_id" in response.json()["message"]
+
+
+def test_delete_by_source_carries_the_workspace(rest_app) -> None:
+    client, _, _, graph = rest_app
+    _seed_two_sources(client)
+
+    response = client.delete("/v1/graph/source/doc1?workspace=lightrag", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json()["workspace"] == "lightrag"

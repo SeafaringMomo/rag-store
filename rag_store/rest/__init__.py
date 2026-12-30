@@ -1254,6 +1254,28 @@ def routes(settings: Settings | None = None) -> list[Route]:
             return _json(graph_contracts.GraphDeleteResult(
                 workspace=c.graph.label_for(workspace), removed=removed))
 
+        async def source_delete(request, c, caller) -> Response:
+            """Remove everything one document contributed to the graph.
+
+            The source id comes from the path, where `/` arrives decoded: a
+            LightRAG source id is derived from a document name and may contain
+            slashes, so `%2F` works in the segment the way it does not for the
+            entity routes (those have a query spelling for it; here the path
+            segment is the only spelling).
+            """
+            _reject_unknown_query_params(
+                request, {"database", "workspace"},
+                "DELETE /v1/graph/source/{source_id}")
+            source_id = validation.source_id(
+                request.path_params.get("source_id", ""))
+            workspace = _requested_workspace(request)
+            payload = c.graph.delete_by_source(
+                source_id,
+                database=_requested_name(request, RESOURCE_NEO4J_DB, c.settings),
+                workspace=workspace)
+            return _json(graph_contracts.GraphSourceDeleteResult.model_validate(
+                payload))
+
         return [
             _route("/graph/health", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "health", health_graph),
@@ -1287,6 +1309,13 @@ def routes(settings: Settings | None = None) -> list[Route]:
                    "graph_edges_upsert", edges_upsert, resource=RESOURCE_NEO4J_DB),
             _route("/graph/edges", ["DELETE"], SCOPE_WRITE, SERVER_GRAPH,
                    "graph_edge_delete", edge_delete, resource=RESOURCE_NEO4J_DB),
+            # Deleting by source is the ingestion-side counterpart of
+            # `graph_nodes_upsert`: one document's entities and their edges go
+            # together, in one call. Separate from `graph_node_delete`, which
+            # needs the caller to know every entity id already.
+            _route("/graph/source/{source_id}", ["DELETE"], SCOPE_WRITE,
+                   SERVER_GRAPH, "graph_source_delete", source_delete,
+                   resource=RESOURCE_NEO4J_DB),
             _route("/graph/search", ["GET"], SCOPE_READ, SERVER_GRAPH,
                    "graph_search", search, resource=RESOURCE_NEO4J_DB),
         ]

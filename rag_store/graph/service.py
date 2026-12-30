@@ -573,6 +573,50 @@ class GraphStore:
                 f"Neo4j delete_edge failed for {source}->{target}: {exc}") from exc
         return int(record["removed"]) if record else 0
 
+    def delete_by_source(self, source_id: str, *,
+                         database: str | None = None,
+                         workspace: str | None = None) -> dict:
+        """Delete every node whose `source_id` matches, and every edge they touch.
+
+        This is the inverse of ingestion: one document contributes entities
+        (and relations) tagged with its id, and removing the document has to
+        remove exactly those. Deleting by id one at a time cannot do it — the
+        client does not know which ids belong to the document, and paging the
+        whole graph to find out can end early and still report success.
+
+        Both deletes are one statement, so there is no window where the nodes
+        are gone and their edges still point at them. Edges are matched
+        undirected and only inside the workspace label, so a node in another
+        workspace cannot be pulled in through a shared edge.
+        """
+        label = self._label(workspace)
+        name = self.label_for(workspace)
+        source_id = (source_id or "").strip()
+        if not source_id:
+            raise GraphStoreError("source_id must not be empty")
+        try:
+            with self._session(database) as session:
+                record = session.run(
+                    f"MATCH (n:`{label}`) WHERE n.source_id = $source_id "
+                    # Collect first: `count(r)` after a DELETE would count the
+                    # rows that remain, not the ones removed.
+                    f"WITH collect(n) AS doomed "
+                    f"OPTIONAL MATCH (doomed)-[r:DIRECTED]-(:`{label}`) "
+                    f"WITH doomed, collect(DISTINCT r) AS rels "
+                    f"FOREACH (r IN rels | DELETE r) "
+                    f"FOREACH (n IN doomed | DETACH DELETE n) "
+                    f"RETURN size(doomed) AS nodes, size(rels) AS edges",
+                    source_id=source_id).single()
+        except Neo4jError as exc:
+            raise GraphStoreError(
+                f"Neo4j delete_by_source failed for {source_id}: {exc}") from exc
+        nodes = int(record["nodes"]) if record else 0
+        edges = int(record["edges"]) if record else 0
+        logger.info("Neo4j source deleted source_id=%s nodes=%d edges=%d label=%s",
+                    source_id, nodes, edges, name)
+        return {"workspace": name, "source_id": source_id,
+                "nodes_deleted": nodes, "edges_deleted": edges}
+
 
 def _plain(value: Any) -> Any:
     """Neo4j property values as JSON-native types."""
